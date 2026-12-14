@@ -752,6 +752,18 @@ func (n *NeutrinoNotifier) notifyBlockEpochClient(epochClient *blockEpochRegistr
 	}
 }
 
+// extendHistoricalDispatch bounds a historical confirmation scan after the
+// filter update. An initial scan extends to the current tip. A supplemental
+// scan covers a fixed prefix and stops at the surviving tip after a reorg.
+func extendHistoricalDispatch(endHeight *uint32, supplemental bool,
+	currentHeight uint32) {
+
+	if supplemental {
+		currentHeight = min(*endHeight, currentHeight)
+	}
+	*endHeight = currentHeight
+}
+
 // RegisterSpendNtfn registers an intent to be notified once the target
 // outpoint/output script has been spent by a transaction on-chain. When
 // intending to be notified of the spend of an output script, a nil outpoint
@@ -828,14 +840,6 @@ func (n *NeutrinoNotifier) RegisterSpendNtfn(outpoint *wire.OutPoint,
 		return ntfn.Event, nil
 	}
 
-	// Grab the current best height as the height may have been updated
-	// while we were draining the chainUpdates queue.
-	n.bestBlockMtx.RLock()
-	currentHeight := uint32(n.bestBlock.Height)
-	n.bestBlockMtx.RUnlock()
-
-	ntfn.HistoricalDispatch.EndHeight = currentHeight
-
 	// With the filter updated, we'll dispatch our historical rescan to
 	// ensure we detect the spend if it happened in the past.
 	n.wg.Add(1)
@@ -861,21 +865,22 @@ func (n *NeutrinoNotifier) RegisterSpendNtfn(outpoint *wire.OutPoint,
 			}
 		}
 
+		// GetUtxo determines the scan end from its own chain tip.
 		spendReport, err := n.p2pNode.GetUtxo(
 			neutrino.WatchInputs(inputToWatch),
 			neutrino.StartBlock(&headerfs.BlockStamp{
 				Height: int32(ntfn.HistoricalDispatch.StartHeight),
 			}),
-			neutrino.EndBlock(&headerfs.BlockStamp{
-				Height: int32(ntfn.HistoricalDispatch.EndHeight),
-			}),
 			neutrino.ProgressHandler(func(processedHeight uint32) {
 				// We persist the rescan progress to achieve incremental
 				// behavior across restarts, otherwise long rescans may
 				// start from the beginning with every restart.
-				err := n.spendHintCache.CommitSpendHint(
-					processedHeight,
-					ntfn.HistoricalDispatch.SpendRequest)
+				err := chainntnfs.CommitSpendHints(
+					n.spendHintCache,
+					ntfn.HistoricalDispatch.ProgressHints(
+						processedHeight,
+					),
+				)
 				if err != nil {
 					chainntnfs.Log.Errorf("Failed to update rescan "+
 						"progress: %v", err)
@@ -994,7 +999,14 @@ func (n *NeutrinoNotifier) RegisterConfirmationsNtfn(txid *chainhash.Hash,
 	currentHeight := uint32(n.bestBlock.Height)
 	n.bestBlockMtx.RUnlock()
 
-	ntfn.HistoricalDispatch.EndHeight = currentHeight
+	// An initial scan ends at the txNotifier height observed during
+	// registration. Extend that scan through any blocks connected while the
+	// filter update was in flight. A supplemental scan ends below the range
+	// that is already covered and is capped at the surviving tip.
+	extendHistoricalDispatch(
+		&ntfn.HistoricalDispatch.EndHeight,
+		ntfn.HistoricalDispatch.Supplemental, currentHeight,
+	)
 
 	// Finally, with the filter updated, we can dispatch the historical
 	// rescan to ensure we can detect if the event happened in the past.

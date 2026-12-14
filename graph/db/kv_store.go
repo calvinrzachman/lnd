@@ -417,13 +417,10 @@ func (c *KVStore) AddrsForNode(ctx context.Context, v lnwire.GossipVersion,
 // NOTE: If an edge can't be found, or wasn't advertised, then a nil pointer
 // for that particular channel edge routing policy will be passed into the
 // callback.
-func (c *KVStore) ForEachChannel(_ context.Context, v lnwire.GossipVersion,
+func (c *KVStore) ForEachChannel(_ context.Context,
 	cb func(*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
-		*models.ChannelEdgePolicy) error, reset func()) error {
-
-	if v != lnwire.GossipVersion1 {
-		return ErrVersionNotSupportedForKVDB
-	}
+		*models.ChannelEdgePolicy) error,
+	reset func()) error {
 
 	return forEachChannel(c.db, cb, reset)
 }
@@ -846,12 +843,8 @@ func (c *KVStore) DisabledChannelIDs(
 // early.
 //
 // NOTE: this is part of the Store interface.
-func (c *KVStore) ForEachNode(_ context.Context, v lnwire.GossipVersion,
+func (c *KVStore) ForEachNode(_ context.Context,
 	cb func(*models.Node) error, reset func()) error {
-
-	if v != lnwire.GossipVersion1 {
-		return ErrVersionNotSupportedForKVDB
-	}
 
 	return forEachNode(c.db, func(tx kvdb.RTx,
 		node *models.Node) error {
@@ -3357,25 +3350,37 @@ func (c *KVStore) delChannelEdgeUnsafe(edges, edgeIndex, chanIndex,
 func makeZombiePubkeys(node1, node2 [33]byte, e1, e2 *time.Time) ([33]byte,
 	[33]byte) {
 
+	// Work out which side is stale, then fill in that side's key. Each slot
+	// is only ever set from its own node's key, so the keys can't end up in
+	// the wrong slot, which would leave the channel impossible to
+	// resurrect.
+	var stale1, stale2 bool
 	switch {
-	// If we don't have either edge policy, we'll return both pubkeys so
-	// that the channel can be resurrected by either party.
+	// If we don't have either edge policy, both sides are stale, so that
+	// the channel can be resurrected by either party.
 	case e1 == nil && e2 == nil:
-		return node1, node2
+		stale1, stale2 = true, true
 
 	// If we're missing edge1, or if both edges are present but edge1 is
-	// older, we'll return edge1's pubkey and a blank pubkey for edge2. This
-	// means that only an update from edge1 will be able to resurrect the
-	// channel.
+	// older, only an update from node1 can resurrect the channel.
 	case e1 == nil || (e2 != nil && e1.Before(*e2)):
-		return node1, [33]byte{}
+		stale1 = true
 
-	// Otherwise, we're missing edge2 or edge2 is the older side, so we
-	// return a blank pubkey for edge1. In this case, only an update from
-	// edge2 can resurect the channel.
+	// Otherwise, we're missing edge2 or edge2 is the older side, so only an
+	// update from node2 can resurrect the channel.
 	default:
-		return [33]byte{}, node1
+		stale2 = true
 	}
+
+	var key1, key2 [33]byte
+	if stale1 {
+		key1 = node1
+	}
+	if stale2 {
+		key2 = node2
+	}
+
+	return key1, key2
 }
 
 // UpdateEdgePolicy updates the edge routing policy for a single directed edge
@@ -4173,7 +4178,7 @@ func (c *KVStore) FetchChannelEdgesByID(_ context.Context,
 			// party as this is the only information we have about
 			// it and return an error signaling so.
 			zombieEdge, err := models.NewV1Channel(
-				0, chainhash.Hash{}, pubKey1, pubKey2,
+				chanID, chainhash.Hash{}, pubKey1, pubKey2,
 				&models.ChannelV1Fields{},
 			)
 			if err != nil {
@@ -4217,6 +4222,33 @@ func (c *KVStore) FetchChannelEdgesByID(_ context.Context,
 	}
 
 	return edgeInfo, policy1, policy2, nil
+}
+
+// FetchChannelEdgesByIDPreferred looks up the channel by ID. The KV store
+// only supports gossip v1, so this simply delegates to the versioned fetch.
+//
+// NOTE: part of the Store interface.
+func (c *KVStore) FetchChannelEdgesByIDPreferred(ctx context.Context,
+	chanID uint64) (
+	*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
+	*models.ChannelEdgePolicy, error) {
+
+	return c.FetchChannelEdgesByID(ctx, lnwire.GossipVersion1, chanID)
+}
+
+// FetchChannelEdgesByOutpointPreferred looks up the channel by funding
+// outpoint. The KV store only supports gossip v1, so this simply delegates to
+// the versioned fetch.
+//
+// NOTE: part of the Store interface.
+func (c *KVStore) FetchChannelEdgesByOutpointPreferred(
+	ctx context.Context, op *wire.OutPoint) (
+	*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
+	*models.ChannelEdgePolicy, error) {
+
+	return c.FetchChannelEdgesByOutpoint(
+		ctx, lnwire.GossipVersion1, op,
+	)
 }
 
 // IsPublicNode is a helper method that determines whether the node with the

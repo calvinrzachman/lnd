@@ -917,9 +917,30 @@ func (s *Switch) ForwardPackets(linkQuit <-chan struct{},
 
 	// Now, forward any packets for circuits that were successfully added to
 	// the switch's circuit map.
-	for _, packet := range addedPackets {
+	for i, packet := range addedPackets {
 		err := s.routeAsync(packet, fwdChan, linkQuit)
 		if err != nil {
+			// CommitCircuits persisted the entire batch before
+			// routing began. If this packet could not be handed to
+			// the switch, neither it nor any later packet can have
+			// reached an outgoing mailbox. Remove their half
+			// circuits so the incoming link can safely replay them
+			// after reconnecting.
+			unforwarded := make(
+				[]CircuitKey, 0, len(addedPackets)-i,
+			)
+			for _, pkt := range addedPackets[i:] {
+				unforwarded = append(unforwarded, pkt.inKey())
+			}
+
+			cleanupErr := s.circuits.DeleteCircuits(unforwarded...)
+			if cleanupErr != nil {
+				return fmt.Errorf("failed to forward packet: "+
+					"%v; unable to remove unforwarded "+
+					"circuits: %w",
+					err, cleanupErr)
+			}
+
 			return fmt.Errorf("failed to forward packet %w", err)
 		}
 		numSent++
@@ -2203,6 +2224,10 @@ func (s *Switch) reforwardResponses() error {
 		return err
 	}
 
+	// Collect the set of channels that may have outstanding responses in
+	// their forwarding packages. We skip locally-initiated payments and
+	// pending channels, since neither will have fwd pkgs to reload.
+	sources := make([]lnwire.ShortChannelID, 0, len(openChannels))
 	for _, openChannel := range openChannels {
 		shortChanID := openChannel.ShortChanID()
 
@@ -2217,34 +2242,43 @@ func (s *Switch) reforwardResponses() error {
 			continue
 		}
 
-		// Channels in open or waiting-close may still have responses in
-		// their forwarding packages. We will continue to reattempt
-		// forwarding on startup until the channel is fully-closed.
-		//
-		// Load this channel's forwarding packages, and deliver them to
-		// the switch.
-		fwdPkgs, err := s.loadChannelFwdPkgs(shortChanID)
-		if err != nil {
-			log.Errorf("unable to load forwarding "+
-				"packages for %v: %v", shortChanID, err)
-			return err
-		}
-
-		s.reforwardSettleFails(fwdPkgs)
+		sources = append(sources, shortChanID)
 	}
+
+	if len(sources) == 0 {
+		return nil
+	}
+
+	// Channels in open or waiting-close may still have responses in their
+	// forwarding packages. We will continue to reattempt forwarding on
+	// startup until the channel is fully-closed.
+	//
+	// Load all fwd pkgs across the active channel set in a single read
+	// transaction, which is materially faster than opening one tx per
+	// channel for nodes with a large channel set.
+	fwdPkgs, err := s.loadChannelFwdPkgsSet(sources)
+	if err != nil {
+		log.Errorf("unable to load forwarding packages: %v", err)
+		return err
+	}
+
+	s.reforwardSettleFails(fwdPkgs)
 
 	return nil
 }
 
-// loadChannelFwdPkgs loads all forwarding packages owned by the `source` short
-// channel identifier.
-func (s *Switch) loadChannelFwdPkgs(source lnwire.ShortChannelID) ([]*channeldb.FwdPkg, error) {
+// loadChannelFwdPkgsSet loads all forwarding packages owned by the provided
+// set of `sources` short channel identifiers using a single read transaction.
+// The returned slice contains the fwd pkgs across all channels; each FwdPkg
+// carries its originating channel via its Source field.
+func (s *Switch) loadChannelFwdPkgsSet(
+	sources []lnwire.ShortChannelID) ([]*channeldb.FwdPkg, error) {
 
 	var fwdPkgs []*channeldb.FwdPkg
 	if err := kvdb.View(s.cfg.DB, func(tx kvdb.RTx) error {
 		var err error
-		fwdPkgs, err = s.cfg.SwitchPackager.LoadChannelFwdPkgs(
-			tx, source,
+		fwdPkgs, err = s.cfg.SwitchPackager.LoadChannelFwdPkgsSet(
+			tx, sources,
 		)
 		return err
 	}, func() {
@@ -2770,10 +2804,12 @@ func (s *Switch) removeLink(chanID lnwire.ChannelID) ChannelLink {
 	return link
 }
 
-// UpdateShortChanID locates the link with the passed-in chanID and updates the
-// underlying channel state. This is only used in zero-conf channels to allow
-// the confirmed SCID to be updated.
-func (s *Switch) UpdateShortChanID(chanID lnwire.ChannelID) error {
+// UpdateShortChanID locates the link with the passed-in chanID and sets the
+// confirmed SCID on its underlying channel state. This is only used in
+// zero-conf channels to allow the confirmed SCID to be updated.
+func (s *Switch) UpdateShortChanID(chanID lnwire.ChannelID,
+	realScid lnwire.ShortChannelID) error {
+
 	s.indexMtx.Lock()
 	defer s.indexMtx.Unlock()
 
@@ -2786,7 +2822,7 @@ func (s *Switch) UpdateShortChanID(chanID lnwire.ChannelID) error {
 
 	// Try to update the link's underlying channel state, returning early
 	// if this update failed.
-	_, err := link.UpdateShortChanID()
+	_, err := link.UpdateShortChanID(realScid)
 	if err != nil {
 		return err
 	}

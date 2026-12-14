@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -35,7 +36,9 @@ func decodePayReq(invoice *invoices.Invoice,
 	}
 
 	var err error
-	decoded, err := zpay32.Decode(paymentRequest, activeNetParams)
+	decoded, err := zpay32.DecodeStoredInvoice(
+		paymentRequest, activeNetParams,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to decode payment "+
 			"request: %v", err)
@@ -80,6 +83,12 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 	satAmtPaid := invoice.AmtPaid.ToSatoshis()
 
 	isSettled := invoice.State == invoices.ContractSettled
+	isAMP := invoice.IsAMP()
+
+	// State records the release decision, unlike a known preimage, which
+	// ordinary invoices can have before payment. Preserve legacy settled
+	// headers even when their original HTLC records are unavailable.
+	preimageReleased := !isAMP && invoice.State.PreimageReleased()
 
 	var state lnrpc.Invoice_InvoiceState
 	switch invoice.State {
@@ -94,6 +103,9 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 
 	case invoices.ContractAccepted:
 		state = lnrpc.Invoice_ACCEPTED
+
+	case invoices.ContractPendingSettle:
+		state = lnrpc.Invoice_PENDING_SETTLE
 
 	default:
 		return nil, fmt.Errorf("unknown invoice state %v",
@@ -110,8 +122,21 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 			state = lnrpc.InvoiceHTLCState_SETTLED
 		case invoices.HtlcStateCanceled:
 			state = lnrpc.InvoiceHTLCState_CANCELED
+		case invoices.HtlcStateFailed:
+			state = lnrpc.InvoiceHTLCState_FAILED
+		case invoices.HtlcStatePendingSettle:
+			state = lnrpc.InvoiceHTLCState_PENDING_SETTLE
 		default:
 			return nil, fmt.Errorf("unknown state %v", htlc.State)
+		}
+
+		// A canceled parent can still carry release history after every
+		// released child failed. Keep this separate from the predicate
+		// used for active claims and paid-value accounting.
+		if !isAMP && (htlc.State.PreimageReleased() ||
+			htlc.State == invoices.HtlcStateFailed) {
+
+			preimageReleased = true
 		}
 
 		rpcHtlc := lnrpc.InvoiceHTLC{
@@ -155,8 +180,13 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 			}
 		}
 
-		// Only report resolved times if htlc is resolved.
-		if htlc.State != invoices.HtlcStateAccepted {
+		// Preimage release records a timestamp internally, but a
+		// pending HTLC has no final resolution time to expose to RPC
+		// callers.
+		if htlc.State == invoices.HtlcStateSettled ||
+			htlc.State == invoices.HtlcStateCanceled ||
+			htlc.State == invoices.HtlcStateFailed {
+
 			rpcHtlc.ResolveTime = htlc.ResolveTime.Unix()
 		}
 
@@ -195,9 +225,15 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 		Features:    CreateRPCFeatures(invoice.Terms.Features),
 		IsKeysend:   invoice.IsKeysend(),
 		PaymentAddr: invoice.Terms.PaymentAddr[:],
-		IsAmp:       invoice.IsAMP(),
+		IsAmp:       isAMP,
 		IsBlinded:   invoice.IsBlinded(),
 	}
+
+	if invoice.IsBolt12 {
+		rpcInvoice.Bolt12Detail = marshalBolt12Detail(invoice)
+	}
+
+	rpcInvoice.PreimageReleased = preimageReleased
 
 	rpcInvoice.AmpInvoiceState = make(map[string]*lnrpc.AMPInvoiceState)
 	for setID, ampState := range invoice.AMPState {
@@ -236,6 +272,55 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 	}
 
 	return rpcInvoice, nil
+}
+
+// CreateRPCInvoiceWithStatus converts an invoice for RPC clients. When
+// usePendingSettle is false, it reports pending settlement as accepted and
+// failed HTLCs as canceled for clients that only know the legacy enums.
+func CreateRPCInvoiceWithStatus(invoice *invoices.Invoice,
+	activeNetParams *chaincfg.Params,
+	usePendingSettle bool) (*lnrpc.Invoice, error) {
+
+	rpcInvoice, err := CreateRPCInvoice(invoice, activeNetParams)
+	if err != nil {
+		return nil, err
+	}
+	if usePendingSettle {
+		return rpcInvoice, nil
+	}
+
+	// Adjust the response enums after conversion so accounting, finality
+	// and release history still depend on the stored states.
+	if rpcInvoice.State == lnrpc.Invoice_PENDING_SETTLE {
+		rpcInvoice.State = lnrpc.Invoice_ACCEPTED
+	}
+	for _, htlc := range rpcInvoice.Htlcs {
+		switch htlc.State {
+		case lnrpc.InvoiceHTLCState_PENDING_SETTLE:
+			htlc.State = lnrpc.InvoiceHTLCState_ACCEPTED
+		case lnrpc.InvoiceHTLCState_FAILED:
+			htlc.State = lnrpc.InvoiceHTLCState_CANCELED
+		}
+	}
+
+	return rpcInvoice, nil
+}
+
+// marshalBolt12Detail maps the offer hash, payer id and quantity of a BOLT 12
+// invoice to its RPC detail.
+func marshalBolt12Detail(invoice *invoices.Invoice) *lnrpc.OfferInvoiceDetail {
+	// A proto string must be valid UTF-8, and the codec does not check
+	// the payer note.
+	payerNote := strings.ToValidUTF8(
+		string(invoice.InvreqPayerNote), "\uFFFD",
+	)
+
+	return &lnrpc.OfferInvoiceDetail{
+		OfferHash:     invoice.OfferHash,
+		InvreqPayerId: invoice.InvreqPayerID,
+		Quantity:      invoice.InvreqQuantity,
+		PayerNote:     payerNote,
+	}
 }
 
 // CreateRPCFeatures maps a feature vector into a list of lnrpc.Features.

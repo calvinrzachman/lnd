@@ -221,6 +221,23 @@ func (h *HarnessTest) Context() context.Context {
 	return h.runCtx
 }
 
+// NativeSQLEnabled returns true when the nodes run on a SQL database backend
+// with native SQL tables.
+func (h *HarnessTest) NativeSQLEnabled() bool {
+	if !h.manager.nativeSQL {
+		return false
+	}
+
+	return h.manager.dbBackend == node.BackendSqlite ||
+		h.manager.dbBackend == node.BackendPostgres
+}
+
+// SetNativeSQLWallet configures whether nodes launched by the harness enable
+// opt-in native SQL wallet storage on SQLite or PostgreSQL backends.
+func (h *HarnessTest) SetNativeSQLWallet(enabled bool) {
+	h.manager.nativeSQLWallet = enabled
+}
+
 // setupWatchOnlyNode initializes a node with the watch-only accounts of an
 // associated remote signing instance.
 func (h *HarnessTest) setupWatchOnlyNode(name string,
@@ -1800,8 +1817,9 @@ func (h *HarnessTest) CleanupForceClose(hn *node.HarnessNode) {
 	// of blocks to mine. This may end up mining more blocks than needed.
 	h.MineEmptyBlocks(node.DefaultCSV - 1)
 
-	// Assert there is one pending sweep.
-	h.AssertNumPendingSweeps(hn, 1)
+	// Assert there is at least one pending sweep. Anchor channels can also
+	// have an uneconomical anchor sweep request.
+	h.AssertAtLeastNumPendingSweeps(hn, 1)
 
 	// The node should now sweep the funds, clean up by mining the sweeping
 	// tx.

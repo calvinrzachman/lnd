@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -16,6 +17,8 @@ type notifyExitHopData struct {
 	hodlChan      chan<- interface{}
 	expiry        uint32
 	currentHeight int32
+	envelope      []byte
+	pathID        *chainhash.Hash
 }
 
 type mockRegistry struct {
@@ -26,7 +29,8 @@ type mockRegistry struct {
 
 	// invoices holds the invoices returned by LookupInvoice. Hashes that
 	// are not present report ErrInvoiceNotFound.
-	invoices map[lntypes.Hash]invoices.Invoice
+	invoices  map[lntypes.Hash]invoices.Invoice
+	lookupErr error
 
 	// ampPreimages holds the settled AMP child preimages per set ID.
 	ampPreimages map[[32]byte][]lntypes.Preimage
@@ -52,6 +56,8 @@ func (r *mockRegistry) NotifyExitHopHtlc(payHash lntypes.Hash,
 		paidAmount:    paidAmount,
 		expiry:        expiry,
 		currentHeight: currentHeight,
+		envelope:      payload.InvoiceEnvelope(),
+		pathID:        payload.PathID(),
 	}
 
 	return r.notifyResolution, r.notifyErr
@@ -61,6 +67,10 @@ func (r *mockRegistry) HodlUnsubscribeAll(subscriber chan<- interface{}) {}
 
 func (r *mockRegistry) LookupInvoice(_ context.Context,
 	payHash lntypes.Hash) (invoices.Invoice, error) {
+
+	if r.lookupErr != nil {
+		return invoices.Invoice{}, r.lookupErr
+	}
 
 	invoice, ok := r.invoices[payHash]
 	if !ok {

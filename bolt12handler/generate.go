@@ -1,16 +1,20 @@
 package bolt12handler
 
 import (
-	"crypto/rand"
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math/bits"
 	"time"
+	"unicode/utf8"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/bolt12"
+	"github.com/lightningnetwork/lnd/bolt12handler/envelope"
 	"github.com/lightningnetwork/lnd/clock"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
@@ -23,12 +27,29 @@ var (
 	// invreq_quantity does not fit in a uint64.
 	errAmountOverflow = errors.New("invoice amount overflows uint64")
 
-	// errOfferWithoutIssuerID is returned for an offer that has
-	// offer_paths but no offer_issuer_id. Its invoice must use the blinded
-	// node id of the arrival path, which GenerateInvoice does not support
-	// yet.
-	errOfferWithoutIssuerID = errors.New("offer without " +
-		"offer_issuer_id is not supported")
+	// errIssuerIDMismatch is returned when offer_issuer_id is not the
+	// node identity key. The payer would reject an invoice signed with the
+	// node key.
+	errIssuerIDMismatch = errors.New("offer_issuer_id is not the node " +
+		"key")
+
+	// errNoArrivalPathKey is returned for an offer without
+	// offer_issuer_id when the key that the request arrived under is
+	// unknown. The invoice must then be signed with the blinded node key
+	// of the arrival path.
+	errNoArrivalPathKey = errors.New("offer without offer_issuer_id " +
+		"and no arrival path key")
+
+	// errNoBlindedOfferPath is returned when no multi-hop payment path
+	// exists for an invoice signed under a blinded node id. The single-hop
+	// fallback names our node, which such an invoice hides.
+	errNoBlindedOfferPath = errors.New("no multi-hop payment path for " +
+		"an invoice signed under a blinded node id")
+
+	// errMissingPayerID is returned for an invoice request without
+	// invreq_payer_id. The invoice envelope must carry the payer id.
+	errMissingPayerID = errors.New("invoice request has no " +
+		"invreq_payer_id")
 
 	// errCurrencyConversion is returned when the invoice amount needs a
 	// conversion from offer_currency to msat. The handler has no exchange
@@ -40,11 +61,15 @@ var (
 // InvoiceConfig holds the dependencies and node settings of GenerateInvoice.
 type InvoiceConfig struct {
 	// Signer signs the invoice with the node identity key.
-	Signer NodeSigner
+	Signer Signer
 
 	// PathBuilder constructs the blinded payment paths. If it is nil, the
 	// invoice uses a single-hop blinded path to this node.
 	PathBuilder PaymentPathBuilder
+
+	// PathIDKey computes the payment path id and the preimage of the
+	// invoice.
+	PathIDKey PathIDKey
 
 	// Clock provides the invoice creation time.
 	Clock clock.Clock
@@ -64,6 +89,9 @@ func (c *InvoiceConfig) Validate() error {
 
 	case c.Clock == nil:
 		return errors.New("invoice config has no clock")
+
+	case c.PathIDKey == PathIDKey{}:
+		return errors.New("invoice config has no path id key")
 	}
 
 	return nil
@@ -80,13 +108,15 @@ type PaymentPathResult struct {
 }
 
 // PaymentPathBuilder constructs blinded payment paths for a BOLT 12 invoice.
-// The builder receives the invoice amount and a path_id to embed in the final
-// hop's encrypted data.
+// The builder receives the invoice amount, a path_id, and an optional invoice
+// envelope to embed in the final hop's encrypted data.
 type PaymentPathBuilder interface {
 	// BuildPaymentPaths returns blinded payment paths suitable for
-	// embedding in a BOLT 12 invoice.
-	BuildPaymentPaths(amountMsat uint64,
-		pathID []byte) (*PaymentPathResult, error)
+	// embedding in a BOLT 12 invoice. The context is the one of the
+	// invoice request, so Handler.Stop ends the work.
+	BuildPaymentPaths(ctx context.Context, amountMsat uint64,
+		pathID []byte, invoiceEnvelope []byte) (*PaymentPathResult,
+		error)
 }
 
 // InvoiceResult contains the output of invoice generation.
@@ -109,48 +139,96 @@ type InvoiceResult struct {
 }
 
 // GenerateInvoice creates a BOLT 12 invoice in response to a validated invoice
-// request. The invoice mirrors the request, and the node identity key signs
-// it. If cfg.PathBuilder is nil or fails, a single-hop blinded path is used as
-// fallback.
-func GenerateInvoice(cfg *InvoiceConfig,
-	ir *bolt12.InvoiceRequest) (*InvoiceResult, error) {
+// request. The invoice mirrors the request. The invoice envelope records
+// offerHash, the hash of the offer that the request answers. If
+// cfg.PathBuilder is nil or fails, the invoice uses a single-hop blinded path
+// to this node, unless the offer hides the node. An invoice that hides the
+// node never names it, so it fails with errNoBlindedOfferPath instead.
+// arrivalKey is the key behind the blinded node id that the request arrived
+// at, and an offer without offer_issuer_id needs it. If ctx ends during the
+// path search, GenerateInvoice returns the error of ctx.
+func GenerateInvoice(ctx context.Context, cfg *InvoiceConfig,
+	ir *bolt12.InvoiceRequest, offerHash [32]byte,
+	arrivalKey fn.Option[KeyRef]) (*InvoiceResult, error) {
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 
-	// The invoice_node_id is always the node identity key. For an offer
-	// without offer_issuer_id, the payer expects the blinded node id of
-	// the arrival path, so such an invoice would fail and show our
-	// identity.
-	//
-	// TODO: Sign with the blinded node id key to support these offers.
-	if ir.OfferPaths.IsSome() && !ir.OfferIssuerID.IsSome() {
-		return nil, errOfferWithoutIssuerID
-	}
-
-	var preimage lntypes.Preimage
-	if _, err := rand.Read(preimage[:]); err != nil {
-		return nil, fmt.Errorf("generate preimage: %w", err)
-	}
-	paymentHash := preimage.Hash()
-
-	var pathID [32]byte
-	if _, err := rand.Read(pathID[:]); err != nil {
-		return nil, fmt.Errorf("generate path_id: %w", err)
-	}
-
-	invoiceAmount, err := computeInvoiceAmount(ir)
+	// Choose the identity the invoice is signed under. An offer that
+	// publishes offer_paths instead of offer_issuer_id binds
+	// invoice_node_id to the blinded node the payer reached, so signing
+	// under our identity key would produce an invoice the payer must
+	// reject.
+	invoiceNodeID, signingKey, err := invoiceSigningIdentity(
+		ir, cfg.Signer, arrivalKey,
+	)
 	if err != nil {
 		return nil, err
 	}
 
+	payerID, err := ir.InvreqPayerID.ValOpt().UnwrapOrErr(
+		errMissingPayerID,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// The envelope carries our copy of the payer note on every blinded
+	// hop, so it keeps only a capped prefix. The invoice that the payer
+	// gets mirrors the full note, but the node rebuilds its invoice from
+	// the envelope, so the rest of a longer note is lost at settlement.
+	// BOLT 12 sets no cap on the note, so GenerateInvoice cuts it and does
+	// not reject the request.
+	payerNote := truncatePayerNote(
+		ir.InvreqPayerNote.ValOpt().UnwrapOr(nil),
+	)
+
+	// The envelope carries the invoice state for stateless BOLT 12
+	// settlement. The envelope and the invoice share the creation time.
+	invoiceAmount, err := computeInvoiceAmount(ir)
+	if err != nil {
+		return nil, err
+	}
+	now := cfg.Clock.Now()
+	invoiceEnvelope, err := envelope.Encode(&envelope.Data{
+		OfferHash: fn.Some(offerHash),
+		PayerID:   [33]byte(payerID.SerializeCompressed()),
+		CreatedAt: uint64(now.Unix()),
+		Amount:    invoiceAmount,
+		Quantity:  uint64(ir.InvreqQuantity.ValOpt().UnwrapOr(0)),
+		PayerNote: payerNote,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode envelope: %w", err)
+	}
+
+	// The path id authenticates the envelope and gives the preimage, so
+	// the node stores nothing until the payment arrives.
+	binding := EnvelopeBinding(invoiceEnvelope)
+	pathID, err := cfg.PathIDKey.newPaymentPathID(binding)
+	if err != nil {
+		return nil, err
+	}
+	preimage, ok := cfg.PathIDKey.checkPaymentPathID(pathID[:], binding)
+	if !ok {
+		return nil, errors.New("new payment path id does not verify")
+	}
+	paymentHash := preimage.Hash()
+
+	// An invoice signed under a blinded node id hides our node, so none of
+	// its payment paths may start at our node.
+	hidesNode := !invoiceNodeID.IsEqual(cfg.Signer.NodePubKey())
+
 	var pathResult *PaymentPathResult
 	if cfg.PathBuilder != nil {
 		pathResult, err = cfg.PathBuilder.BuildPaymentPaths(
-			invoiceAmount, pathID[:],
+			ctx, invoiceAmount, pathID[:], invoiceEnvelope,
 		)
 		switch {
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+
 		case err != nil:
 			log.Debugf("Multi-hop payment path construction "+
 				"failed, falling back to single-hop: %v",
@@ -166,16 +244,28 @@ func GenerateInvoice(cfg *InvoiceConfig,
 		}
 	}
 
+	// The builder can also return a path that starts at our node, padded
+	// with dummy hops. Such a path names our node, so a hidden node drops
+	// it.
+	if pathResult != nil && hidesNode {
+		pathResult = withoutPathsFrom(
+			pathResult, cfg.Signer.NodePubKey(),
+		)
+	}
+
+	// An invoice signed under a blinded node id hides our node, so it
+	// never uses the single-hop path.
+	if pathResult == nil && hidesNode {
+		return nil, errNoBlindedOfferPath
+	}
+
 	// The single-hop path keeps the offer payable when the builder finds
 	// no path through a peer. It names our node as the introduction node.
-	// This shows nothing new, because GenerateInvoice only answers an
-	// offer that names our node in offer_issuer_id.
-	//
-	// TODO: A blinded offer hides our node, so its invoice must fail here
-	// instead of using the single-hop path.
+	// This shows nothing new, because the offer names our node in
+	// offer_issuer_id.
 	if pathResult == nil {
 		path, pathErr := buildSingleHopBlindedPath(
-			cfg.Signer.NodePubKey(), pathID[:],
+			cfg.Signer.NodePubKey(), pathID[:], invoiceEnvelope,
 		)
 		if pathErr != nil {
 			return nil, fmt.Errorf("build single-hop path: %w",
@@ -206,11 +296,10 @@ func GenerateInvoice(cfg *InvoiceConfig,
 	}
 
 	inv := buildInvoiceFromRequest(
-		ir, cfg.Signer.NodePubKey(), paymentHash, pathResult,
-		invoiceAmount, cfg.Clock.Now(),
+		ir, invoiceNodeID, paymentHash, pathResult, invoiceAmount, now,
 	)
 
-	signedInv, encoded, err := signAndEncode(inv, cfg.Signer)
+	signedInv, encoded, err := signAndEncode(inv, cfg.Signer, signingKey)
 	if err != nil {
 		return nil, fmt.Errorf("sign invoice: %w", err)
 	}
@@ -222,6 +311,41 @@ func GenerateInvoice(cfg *InvoiceConfig,
 		PaymentHash: paymentHash,
 		PathID:      pathID,
 	}, nil
+}
+
+// invoiceSigningIdentity resolves the key an invoice must be signed under and
+// the invoice_node_id that names it.
+//
+// The spec gives offer_issuer_id precedence: when the offer published one, the
+// payer checks invoice_node_id against it, so it must be our identity key.
+// With offer_paths and no offer_issuer_id there is no published identity to
+// sign under, so the binding falls to the blinded_node_id of the path the
+// request arrived on. If that path key is unknown, signing fails here, because
+// a payer rejects an invoice signed under the wrong identity.
+func invoiceSigningIdentity(ir *bolt12.InvoiceRequest, signer Signer,
+	arrivalKey fn.Option[KeyRef]) (*btcec.PublicKey, KeyRef, error) {
+
+	if ir.OfferIssuerID.IsSome() {
+		issuerID := ir.OfferIssuerID.ValOpt().UnwrapOr(nil)
+		if !issuerID.IsEqual(signer.NodePubKey()) {
+			return nil, KeyRef{}, errIssuerIDMismatch
+		}
+
+		return signer.NodePubKey(), KeyRef{}, nil
+	}
+
+	key, err := arrivalKey.UnwrapOrErr(errNoArrivalPathKey)
+	if err != nil {
+		return nil, KeyRef{}, err
+	}
+
+	blindedNodeID, err := signer.PubKey(key)
+	if err != nil {
+		return nil, KeyRef{}, fmt.Errorf("derive blinded node id: %w",
+			err)
+	}
+
+	return blindedNodeID, key, nil
 }
 
 // buildInvoiceFromRequest constructs a bolt12.Invoice by mirroring the request
@@ -335,11 +459,40 @@ func expectedOfferAmount(offerAmount, quantity uint64) (uint64, error) {
 	return amount, nil
 }
 
+// withoutPathsFrom returns the paths of the result whose introduction node is
+// not the node, with their pay infos. It returns nil when no path is left.
+func withoutPathsFrom(result *PaymentPathResult,
+	node *btcec.PublicKey) *PaymentPathResult {
+
+	nodeBytes := node.SerializeCompressed()
+
+	kept := &PaymentPathResult{}
+	for i, path := range result.Paths {
+		if bytes.Equal(path.IntroductionNode.Bytes(), nodeBytes) {
+			continue
+		}
+
+		kept.Paths = append(kept.Paths, path)
+		kept.PayInfos = append(kept.PayInfos, result.PayInfos[i])
+	}
+
+	if len(kept.Paths) == 0 {
+		log.Debugf("Every payment path starts at our node, which the " +
+			"invoice hides")
+
+		return nil
+	}
+
+	return kept
+}
+
 // buildSingleHopBlindedPath creates a single-hop blinded payment path for the
 // direct-peer case. The introduction node is the receiver itself, and the
-// single hop's encrypted data carries the path_id for invoice lookup.
+// single hop's encrypted data carries the path_id for invoice lookup and the
+// invoice envelope for settlement.
 func buildSingleHopBlindedPath(nodePubKey *btcec.PublicKey,
-	pathID []byte) (lnwire.BlindedPath, error) {
+	pathID []byte,
+	invoiceEnvelope []byte) (lnwire.BlindedPath, error) {
 
 	sessionKey, err := btcec.NewPrivateKey()
 	if err != nil {
@@ -347,8 +500,11 @@ func buildSingleHopBlindedPath(nodePubKey *btcec.PublicKey,
 			"key: %w", err)
 	}
 
-	// The path_id lets the receiver match the incoming HTLC to the invoice.
-	routeData := record.NewFinalHopBlindedRouteData(nil, pathID)
+	// The path_id lets the receiver match the incoming HTLC, and the
+	// optional envelope lets it reconstruct the invoice.
+	routeData := record.NewFinalHopBlindedRouteData(
+		nil, pathID, invoiceEnvelope,
+	)
 	plainText, err := record.EncodeBlindedRouteData(routeData)
 	if err != nil {
 		return lnwire.BlindedPath{}, fmt.Errorf("encode route data: %w",
@@ -390,10 +546,10 @@ func buildSingleHopBlindedPath(nodePubKey *btcec.PublicKey,
 	}, nil
 }
 
-// signAndEncode attaches the signature to inv in place and returns the bech32
-// string of the signed invoice.
-func signAndEncode(inv *bolt12.Invoice, signer NodeSigner) (*bolt12.Invoice,
-	string, error) {
+// signAndEncode signs inv with key, attaches the signature in place and
+// returns the bech32 string of the signed invoice.
+func signAndEncode(inv *bolt12.Invoice, signer Signer,
+	key KeyRef) (*bolt12.Invoice, string, error) {
 
 	// The root function runs the writer validation, so a malformed invoice
 	// fails before a key signs it.
@@ -402,7 +558,7 @@ func signAndEncode(inv *bolt12.Invoice, signer NodeSigner) (*bolt12.Invoice,
 		return nil, "", err
 	}
 
-	sig, err := signer.SignInvoiceRoot(root)
+	sig, err := signer.SignSchnorr(key, bolt12.InvoiceSignatureTag, root[:])
 	if err != nil {
 		return nil, "", fmt.Errorf("sign: %w", err)
 	}
@@ -417,4 +573,22 @@ func signAndEncode(inv *bolt12.Invoice, signer NodeSigner) (*bolt12.Invoice,
 	}
 
 	return inv, encoded, nil
+}
+
+// truncatePayerNote cuts the payer note to envelope.MaxPayerNoteLen bytes.
+func truncatePayerNote(note []byte) []byte {
+	if len(note) <= envelope.MaxPayerNoteLen {
+		return note
+	}
+
+	// The note is a UTF-8 string, so the cut moves back to the start of a
+	// rune and never splits one.
+	cut := envelope.MaxPayerNoteLen
+	for cut > 0 && !utf8.RuneStart(note[cut]) {
+		cut--
+	}
+
+	log.Debugf("Truncated payer note from %d to %d bytes", len(note), cut)
+
+	return note[:cut]
 }

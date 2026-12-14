@@ -40,12 +40,14 @@ func sendShutdownEvents(chanID lnwire.ChannelID, chanPoint wire.OutPoint,
 	deliveryAddr lnwire.DeliveryAddress, peerPub btcec.PublicKey,
 	postSendEvent fn.Option[ProtocolEvent], chanState ChanStateObserver,
 	env *Environment, localCloseeNonce fn.Option[lnwire.Musig2Nonce],
+	customRecords lnwire.CustomRecords,
 ) (protofsm.DaemonEventSet, fn.Option[lnwire.Musig2Nonce], error) {
 
 	// Create the shutdown message.
 	shutdownMsg := &lnwire.Shutdown{
-		ChannelID: chanID,
-		Address:   deliveryAddr,
+		ChannelID:     chanID,
+		Address:       deliveryAddr,
+		CustomRecords: customRecords,
 	}
 
 	none := fn.None[lnwire.Musig2Nonce]()
@@ -249,48 +251,20 @@ func (c *ChannelActive) ProcessEvent(event ProtocolEvent, env *Environment,
 	// with a special SendPredicate, then go to the ShutdownPending where
 	// we'll wait for the remote to send their shutdown.
 	case *SendShutdown:
-		// If we have an upfront shutdown addr or a delivery addr then
-		// we'll use that. Otherwise, we'll generate a new delivery
-		// addr.
-		shutdownScript, err := env.LocalUpfrontShutdown.Alt(
-			msg.DeliveryAddr,
-		).UnwrapOrFuncErr(env.NewDeliveryScript)
-		if err != nil {
-			return nil, err
-		}
-
-		// We'll emit some daemon events to send the shutdown message
-		// and disable the channel on the network level. In this case,
-		// we don't need a post send event as receive their shutdown is
-		// what'll move us beyond the ShutdownPending state.
-		daemonEvents, closeeNonce, err := sendShutdownEvents(
-			env.ChanID, env.ChanPoint, shutdownScript,
-			env.ChanPeer, fn.None[ProtocolEvent](),
-			env.ChanObserver, env, msg.CloseeNonce,
+		return c.processSendShutdown(
+			msg.DeliveryAddr, fn.Some(msg.IdealFeeRate),
+			msg.CloseeNonce, env,
 		)
-		if err != nil {
-			return nil, err
-		}
 
-		chancloserLog.Infof("ChannelPoint(%v): sending shutdown msg, "+
-			"delivery_script=%x", env.ChanPoint, shutdownScript)
+	case *LocalCloseReq:
+		return c.processSendShutdown(
+			msg.DeliveryAddr, msg.TargetFeeRate,
+			fn.None[lnwire.Musig2Nonce](), env,
+		)
 
-		// From here, we'll transition to the shutdown pending state. In
-		// this state we await their shutdown message (self loop), then
-		// also the flushing event.
+	case *CancelPendingOffer:
 		return &CloseStateTransition{
-			NextState: &ShutdownPending{
-				IdealFeeRate: fn.Some(msg.IdealFeeRate),
-				ShutdownScripts: ShutdownScripts{
-					LocalDeliveryScript: shutdownScript,
-				},
-				NonceState: NonceState{
-					LocalCloseeNonce: closeeNonce,
-				},
-			},
-			NewEvents: fn.Some(RbfEvent{
-				ExternalEvents: daemonEvents,
-			}),
+			NextState: c,
 		}, nil
 
 	// When we receive a shutdown from the remote party, we'll validate the
@@ -327,6 +301,13 @@ func (c *ChannelActive) ProcessEvent(event ProtocolEvent, env *Environment,
 		chancloserLog.Infof("ChannelPoint(%v): sending shutdown msg "+
 			"at next clean commit state", env.ChanPoint)
 
+		// If an aux closer is present, it may want to add custom
+		// records to our shutdown message.
+		customRecords, err := env.shutdownCustomRecords(shutdownAddr)
+		if err != nil {
+			return nil, err
+		}
+
 		// Now that we know the shutdown message is valid, we'll obtain
 		// the set of daemon events we need to emit. We'll also specify
 		// that once the message has actually been sent, that we
@@ -336,6 +317,7 @@ func (c *ChannelActive) ProcessEvent(event ProtocolEvent, env *Environment,
 			env.ChanPeer,
 			fn.Some[ProtocolEvent](&ShutdownComplete{}),
 			env.ChanObserver, env, fn.None[lnwire.Musig2Nonce](),
+			customRecords,
 		)
 		if err != nil {
 			return nil, err
@@ -363,6 +345,10 @@ func (c *ChannelActive) ProcessEvent(event ProtocolEvent, env *Environment,
 					LocalDeliveryScript:  shutdownAddr,
 					RemoteDeliveryScript: remoteAddr,
 				},
+				ShutdownCustomRecords: ShutdownCustomRecords{
+					LocalCustomRecords:  customRecords,
+					RemoteCustomRecords: msg.CustomRecords,
+				},
 				NonceState: NonceState{
 					RemoteCloseeNonce: msg.RemoteShutdownNonce, //nolint:ll
 					LocalCloseeNonce:  closeeNonce,
@@ -379,6 +365,68 @@ func (c *ChannelActive) ProcessEvent(event ProtocolEvent, env *Environment,
 		return nil, fmt.Errorf("%w: received %T while in ChannelActive",
 			ErrInvalidStateTransition, msg)
 	}
+}
+
+// processSendShutdown validates or creates the local delivery script and
+// emits the daemon events needed to send the shutdown message, transitioning
+// ChannelActive into ShutdownPending.
+func (c *ChannelActive) processSendShutdown(
+	deliveryAddr fn.Option[lnwire.DeliveryAddress],
+	idealFeeOpt fn.Option[chainfee.SatPerVByte],
+	closeeNonce fn.Option[lnwire.Musig2Nonce], env *Environment,
+) (*CloseStateTransition, error) {
+
+	// If we have an upfront shutdown addr or a delivery addr then we'll
+	// use that. Otherwise, we'll generate a new delivery addr.
+	shutdownScript, err := env.LocalUpfrontShutdown.Alt(
+		deliveryAddr,
+	).UnwrapOrFuncErr(env.NewDeliveryScript)
+	if err != nil {
+		return nil, err
+	}
+
+	customRecords, err := env.shutdownCustomRecords(shutdownScript)
+	if err != nil {
+		return nil, err
+	}
+
+	// We'll emit some daemon events to send the shutdown message and
+	// disable the channel on the network level. In this case, we don't need
+	// a post send event as receiving their shutdown is what'll move us
+	// beyond the ShutdownPending state.
+	daemonEvents, localCloseeNonce, err := sendShutdownEvents(
+		env.ChanID, env.ChanPoint, shutdownScript, env.ChanPeer,
+		fn.None[ProtocolEvent](), env.ChanObserver, env, closeeNonce,
+		customRecords,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	chancloserLog.Infof("ChannelPoint(%v): sending shutdown msg, "+
+		"delivery_script=%x", env.ChanPoint, shutdownScript)
+
+	// From here, we'll transition to the shutdown pending state. In this
+	// state we await their shutdown message (self loop), then also the
+	// flushing event.
+	return &CloseStateTransition{
+		NextState: &ShutdownPending{
+			IdealFeeRate: idealFeeOpt,
+			ShutdownScripts: ShutdownScripts{
+				LocalDeliveryScript: shutdownScript,
+			},
+			ShutdownCustomRecords: ShutdownCustomRecords{
+				LocalCustomRecords: customRecords,
+			},
+			NonceState: NonceState{
+				LocalCloseeNonce: localCloseeNonce,
+			},
+			LocalCloseRequested: true,
+		},
+		NewEvents: fn.Some(RbfEvent{
+			ExternalEvents: daemonEvents,
+		}),
+	}, nil
 }
 
 // ProcessEvent takes a protocol event, and implements a state transition for
@@ -415,6 +463,27 @@ func (s *ShutdownPending) ProcessEvent(event ProtocolEvent, env *Environment,
 		// channel flushed event.
 		return &CloseStateTransition{
 			NextState: s,
+		}, nil
+
+	// Buffer a fee-bump request (or record the initial local close rate)
+	// while shutdown is pending.
+	case *LocalCloseReq:
+		nextState := *s
+		applyLocalCloseReqToPending(
+			&nextState.LocalCloseRequested, &nextState.IdealFeeRate,
+			&nextState.PendingBump, msg,
+		)
+
+		return &CloseStateTransition{
+			NextState: &nextState,
+		}, nil
+
+	case *CancelPendingOffer:
+		nextState := *s
+		cancelPendingBump(&nextState.PendingBump, msg.Seq)
+
+		return &CloseStateTransition{
+			NextState: &nextState,
 		}, nil
 
 	// When we receive a shutdown from the remote party, we'll validate the
@@ -495,7 +564,13 @@ func (s *ShutdownPending) ProcessEvent(event ProtocolEvent, env *Environment,
 					LocalDeliveryScript:  s.LocalDeliveryScript, //nolint:ll
 					RemoteDeliveryScript: msg.ShutdownScript,    //nolint:ll
 				},
-				NonceState: updatedNonceState,
+				ShutdownCustomRecords: ShutdownCustomRecords{
+					LocalCustomRecords:  s.LocalCustomRecords, //nolint:ll
+					RemoteCustomRecords: msg.CustomRecords,
+				},
+				NonceState:          updatedNonceState,
+				LocalCloseRequested: s.LocalCloseRequested,
+				PendingBump:         s.PendingBump,
 			},
 			NewEvents: newEvents,
 		}, nil
@@ -538,9 +613,12 @@ func (s *ShutdownPending) ProcessEvent(event ProtocolEvent, env *Environment,
 		// We'll stay here until we receive the ChannelFlushed event.
 		return &CloseStateTransition{
 			NextState: &ChannelFlushing{
-				IdealFeeRate:    s.IdealFeeRate,
-				ShutdownScripts: s.ShutdownScripts,
-				NonceState:      s.NonceState,
+				ShutdownCustomRecords: s.ShutdownCustomRecords,
+				IdealFeeRate:          s.IdealFeeRate,
+				ShutdownScripts:       s.ShutdownScripts,
+				NonceState:            s.NonceState,
+				LocalCloseRequested:   s.LocalCloseRequested,
+				PendingBump:           s.PendingBump,
 			},
 			NewEvents: newEvents,
 		}, nil
@@ -588,6 +666,27 @@ func (c *ChannelFlushing) ProcessEvent(event ProtocolEvent, env *Environment,
 			NextState: c,
 		}, nil
 
+	// Buffer a fee-bump request while the channel is flushing so we offer
+	// the requested fee rate as soon as flushing completes.
+	case *LocalCloseReq:
+		nextState := *c
+		applyLocalCloseReqToPending(
+			&nextState.LocalCloseRequested, &nextState.IdealFeeRate,
+			&nextState.PendingBump, msg,
+		)
+
+		return &CloseStateTransition{
+			NextState: &nextState,
+		}, nil
+
+	case *CancelPendingOffer:
+		nextState := *c
+		cancelPendingBump(&nextState.PendingBump, msg.Seq)
+
+		return &CloseStateTransition{
+			NextState: &nextState,
+		}, nil
+
 	// If we receive the ChannelFlushed event, then the coast is clear so
 	// we'll now morph into the dual peer state so we can handle any
 	// messages needed to drive forward the close process.
@@ -596,25 +695,54 @@ func (c *ChannelFlushing) ProcessEvent(event ProtocolEvent, env *Environment,
 		// we'll be using to close the channel, so we'll create them
 		// here.
 		closeTerms := CloseChannelTerms{
-			ShutdownScripts:  c.ShutdownScripts,
-			ShutdownBalances: msg.ShutdownBalances,
-			NonceState:       c.NonceState,
+			ShutdownScripts:       c.ShutdownScripts,
+			ShutdownCustomRecords: c.ShutdownCustomRecords,
+			ShutdownBalances:      msg.ShutdownBalances,
+			NonceState:            c.NonceState,
 		}
 
 		chancloserLog.Infof("ChannelPoint(%v): channel flushed! "+
 			"proceeding with co-op close", env.ChanPoint)
 
-		// If an ideal fee rate was specified, then we'll use that,
-		// otherwise we'll fall back to the default value given in the
-		// env.
-		idealFeeRate := c.IdealFeeRate.UnwrapOr(env.DefaultFeeRate)
+		// For an aux channel, the aux closer signs its asset state
+		// once for the whole negotiation, so we fetch the aux outputs
+		// now and carry them along in the close terms, where every
+		// close transaction we sign from here on is checked against
+		// them.
+		auxTemplate, err := env.closeTemplate(&closeTerms)
+		if err != nil {
+			return nil, err
+		}
+		closeTerms.AuxTemplate = auxTemplate
+
+		// If an explicit fee bump arrived while we were waiting on
+		// shutdown or flushing, prefer its fee rate. Otherwise, fall
+		// back to the ideal fee rate or the environment default.
+		var (
+			idealFeeRate chainfee.SatPerVByte
+			explicitBump bool
+		)
+		c.PendingBump.WhenSome(func(bump PendingLocalOffer) {
+			idealFeeRate = bump.TargetFeeRate
+			explicitBump = true
+		})
+		if !explicitBump {
+			idealFeeRate = c.IdealFeeRate.UnwrapOr(
+				env.DefaultFeeRate,
+			)
+		}
 
 		// We'll then use that fee rate to determine the absolute fee
-		// we'd propose.
+		// we'd propose. Any aux outputs add to the weight of the
+		// close transaction, so they're included in the estimate.
 		localTxOut, remoteTxOut := closeTerms.DeriveCloseTxOuts()
+		auxShape, err := env.auxCloseShape(&closeTerms)
+		if err != nil {
+			return nil, err
+		}
 		absoluteFee := env.FeeEstimator.EstimateFee(
-			env.ChanType, localTxOut, remoteTxOut, nil,
-			idealFeeRate.FeePerKWeight(),
+			env.ChanType, localTxOut, remoteTxOut,
+			auxShapeTxOuts(auxShape), idealFeeRate.FeePerKWeight(),
 		)
 
 		chancloserLog.Infof("ChannelPoint(%v): using ideal_fee=%v, "+
@@ -637,7 +765,8 @@ func (c *ChannelFlushing) ProcessEvent(event ProtocolEvent, env *Environment,
 		//
 		// TODO(roasbeef): also only proceed if was higher than fee in
 		// last round?
-		if closeTerms.LocalCanPayFees(absoluteFee) {
+		canPay := env.localCanPayFees(&closeTerms, absoluteFee)
+		if canPay || explicitBump {
 			// Each time we go into this negotiation flow, we'll
 			// kick off our local state with a new close attempt.
 			// So we'll emit a internal event to drive forward that
@@ -679,6 +808,36 @@ func (c *ChannelFlushing) ProcessEvent(event ProtocolEvent, env *Environment,
 	}
 }
 
+// applyLocalCloseReqToPending records an initial local close fee rate or
+// buffers a fee-bump request while the closer is in ShutdownPending or
+// ChannelFlushing.
+func applyLocalCloseReqToPending(localRequested *bool,
+	idealFeeRate *fn.Option[chainfee.SatPerVByte],
+	pendingBump *fn.Option[PendingLocalOffer], msg *LocalCloseReq) {
+
+	if !*localRequested && idealFeeRate.IsNone() {
+		*localRequested = true
+		*idealFeeRate = msg.TargetFeeRate
+		return
+	}
+
+	msg.TargetFeeRate.WhenSome(func(rate chainfee.SatPerVByte) {
+		*pendingBump = fn.Some(PendingLocalOffer{
+			TargetFeeRate: rate,
+			Seq:           msg.Seq,
+		})
+	})
+}
+
+// cancelPendingBump clears pendingBump if its sequence matches seq.
+func cancelPendingBump(pendingBump *fn.Option[PendingLocalOffer], seq uint64) {
+	pendingBump.WhenSome(func(bump PendingLocalOffer) {
+		if bump.Seq == seq {
+			*pendingBump = fn.None[PendingLocalOffer]()
+		}
+	})
+}
+
 // processNegotiateEvent is a helper function that processes a new event to
 // local channel state once we're in the ClosingNegotiation state.
 func processNegotiateEvent(c *ClosingNegotiation, event ProtocolEvent,
@@ -705,6 +864,12 @@ func processNegotiateEvent(c *ClosingNegotiation, event ProtocolEvent,
 	// proper party.
 	newPeerState := *c
 	newPeerState.PeerState.SetForParty(chanPeer, nextPeerState)
+
+	if pending, ok := nextPeerState.(*ClosePending); ok &&
+		pending != targetPeerState {
+
+		newPeerState.recordCandidate(pending, env)
+	}
 
 	return &CloseStateTransition{
 		NextState: &newPeerState,
@@ -957,6 +1122,13 @@ func (c *ClosingNegotiation) updateAndValidateCloseTerms(event ProtocolEvent,
 		// we update to the new one, just as we do for the initial
 		// shutdown script.
 		if !bytes.Equal(oldRemoteAddr, newRemoteAddr) {
+			// The aux shutdown records of the remote party are
+			// bound to the script they sent them with, so for an
+			// aux channel a new script needs a new shutdown.
+			if c.AuxTemplate.IsSome() {
+				return ErrAuxScriptChange
+			}
+
 			err := validateRemoteDeliveryScript(
 				env.RemoteUpfrontShutdown, newRemoteAddr,
 				env.ChainParams,
@@ -1006,9 +1178,7 @@ func (c *ClosingNegotiation) ProcessEvent(event ProtocolEvent, env *Environment,
 	// now transition to the StateFin state.
 	case *SpendEvent:
 		return &CloseStateTransition{
-			NextState: &CloseFin{
-				ConfirmedTx: msg.Tx,
-			},
+			NextState: c.closeFin(msg.Tx),
 		}, nil
 	}
 
@@ -1046,10 +1216,62 @@ func (c *ClosingNegotiation) ProcessEvent(event ProtocolEvent, env *Environment,
 			"chan state", env.ChanPoint, event)
 		// Drive forward the remote state based on the next event.
 		return processNegotiateEvent(c, event, env, lntypes.Remote)
+
+	case isType[*CancelPendingOffer](event):
+		// The local side already sent or superseded the buffered offer;
+		// treat late cancellation as a no-op.
+		return &CloseStateTransition{
+			NextState: c,
+		}, nil
 	}
 
 	return nil, fmt.Errorf("%w: received %T while in %v",
 		ErrInvalidStateTransition, event, c)
+}
+
+// recordCandidate captures the output descriptors before another offer can
+// change the shared delivery scripts.
+func (c *ClosingNegotiation) recordCandidate(pending *ClosePending,
+	env *Environment) {
+
+	result := CloseFin{AuxOutputs: pending.auxOutputs()}
+
+	if env.ChanInfo != nil {
+		localOut, remoteOut := env.closeOutputs(
+			pending.CloseChannelTerms,
+		)
+		// A dust BTC balance can still carry asset shutdown records.
+		hasAuxTemplate := pending.AuxTemplate.IsSome()
+		if hasAuxTemplate || localOut.Amt >= localOut.DustLimit {
+			result.LocalCloseOutput = fn.Some(localOut)
+		}
+		if hasAuxTemplate || remoteOut.Amt >= remoteOut.DustLimit {
+			result.RemoteCloseOutput = fn.Some(remoteOut)
+		}
+	}
+
+	c.candidates = &closeCandidate{
+		txid:   pending.CloseTx.TxHash(),
+		result: result,
+		prior:  c.candidates,
+	}
+}
+
+// closeFin reports the output metadata of the candidate that confirmed.
+func (c *ClosingNegotiation) closeFin(confirmedTx *wire.MsgTx) *CloseFin {
+	if confirmedTx != nil {
+		txid := confirmedTx.TxHash()
+		for cand := c.candidates; cand != nil; cand = cand.prior {
+			if cand.txid == txid {
+				result := cand.result
+				result.ConfirmedTx = confirmedTx
+
+				return &result
+			}
+		}
+	}
+
+	return &CloseFin{ConfirmedTx: confirmedTx}
 }
 
 // newSigTlv is a helper function that returns a new optional TLV sig field for
@@ -1126,189 +1348,218 @@ func encodeClosingSignatures(env *Environment, wireSig lnwire.Sig,
 func (l *LocalCloseStart) ProcessEvent(event ProtocolEvent, env *Environment,
 ) (*CloseStateTransition, error) {
 
-	switch msg := event.(type) { //nolint:gocritic
+	switch msg := event.(type) {
 	// If we receive a SendOfferEvent, then we'll use the specified fee
 	// rate to generate for the closing transaction with our ideal fee
 	// rate.
+	case *LocalCloseReq:
+		return l.processSendOffer(
+			msg.TargetFeeRate.UnwrapOr(env.DefaultFeeRate), env,
+		)
+
 	case *SendOfferEvent:
-		// given the state of the local/remote outputs.
-		// First, we'll figure out the absolute fee rate we should pay
-		localTxOut, remoteTxOut := l.DeriveCloseTxOuts()
-		absoluteFee := env.FeeEstimator.EstimateFee(
-			env.ChanType, localTxOut, remoteTxOut, nil,
-			msg.TargetFeeRate.FeePerKWeight(),
-		)
-
-		// If we can't actually pay for fees here, then we'll just do a
-		// noop back to the same state to await a new fee rate.
-		if !l.LocalCanPayFees(absoluteFee) {
-			chancloserLog.Infof("ChannelPoint(%v): unable to pay "+
-				"fee=%v with local balance %v, skipping "+
-				"closing_complete", env.ChanPoint, absoluteFee,
-				l.LocalBalance)
-
-			return &CloseStateTransition{
-				NextState: &CloseErr{
-					CloseChannelTerms: l.CloseChannelTerms,
-					Party:             lntypes.Local,
-					ErrState: NewErrStateCantPayForFee(
-						l.LocalBalance.ToSatoshis(),
-						absoluteFee,
-					),
-				},
-			}, nil
-		}
-
-		// Now that we know what fee we want to pay, we'll create a new
-		// signature over our co-op close transaction. For our
-		// proposals, we'll just always use the known RBF sequence
-		// value.
-		localScript := l.LocalDeliveryScript
-
-		var closeOpts []lnwallet.ChanCloseOpt
-		closeOpts = append(closeOpts,
-			lnwallet.WithCustomSequence(mempool.MaxRBFSequence),
-			lnwallet.WithCustomPayer(lntypes.Local),
-		)
-
-		// For taproot channels, we need to use the LocalMusigSession
-		// for signing when we're the closer (sending closing_complete).
-		if env.IsTaproot() {
-			// Initialize with the remote's closee nonce for
-			// signing. This may be using the very first nonce they
-			// send in shutdown, or the nonce they sent in
-			// ClosingSig after responding to our prior offer.
-			initLocalMusigCloseeNonce(
-				env, l.NonceState.RemoteCloseeNonce,
-			)
-
-			// Generate our JIT closer nonce. This sets the internal
-			// localNonce field in LocalMusigSession.
-			_, err := env.LocalMusigSession.ClosingNonce()
-			if err != nil {
-				return nil, fmt.Errorf("failed to generate "+
-					"JIT closer nonce: %w", err)
-			}
-
-			//nolint:ll
-			musigOpts, err := env.LocalMusigSession.ProposalClosingOpts()
-			if err != nil {
-				return nil, fmt.Errorf("failed to get musig "+
-					"closing opts: %w", err)
-			}
-			closeOpts = append(closeOpts, musigOpts...)
-		}
-
-		rawSig, closeTx, closeBalance, err := env.CloseSigner.CreateCloseProposal( //nolint:ll
-			absoluteFee, localScript, l.RemoteDeliveryScript,
-			closeOpts...,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("unable to create close "+
-				"proposal: %w", err)
-		}
-
-		// Depending on the channel type, we'll be encoding a normal
-		// sig, or a musig2 partial sig.
-		var (
-			wireSig         lnwire.Sig
-			musigPartialSig *lnwallet.MusigPartialSig
-		)
-
-		// Depending on the channel type, we'll either have a partial
-		// signature, or a regular signature.
-		switch {
-		case env.IsTaproot():
-			var ok bool
-			musigPartialSig, ok = rawSig.(*lnwallet.MusigPartialSig)
-			if !ok {
-				return nil, fmt.Errorf("expected "+
-					"MusigPartialSig for taproot "+
-					"channel, got %T", rawSig)
-			}
-
-			// Convert to schnorr shell format for wire sig.
-			schnorrSig := musigPartialSig.ToSchnorrShell()
-			wireSig, err = lnwire.NewSigFromSignature(schnorrSig)
-			if err != nil {
-				return nil, err
-			}
-		default:
-			// For non-taproot channels, use regular signature
-			// conversion.
-			wireSig, err = lnwire.NewSigFromSignature(rawSig)
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		chancloserLog.Infof("closing w/ local_addr=%x, "+
-			"remote_addr=%x, fee=%v", localScript[:],
-			l.RemoteDeliveryScript[:], absoluteFee)
-
-		chancloserLog.Infof("proposing closing_tx=%v",
-			spew.Sdump(closeTx))
-
-		var noClosee, noCloser bool
-		switch {
-		case remoteTxOut == nil:
-			noClosee = true
-		case closeBalance < lnwallet.DustLimitForSize(len(localScript)):
-			noCloser = true
-		}
-
-		// Create the appropriate signature structures based on channel
-		// type.
-		closingSigs, taprootClosingSigs, err := encodeClosingSignatures(
-			env, wireSig, musigPartialSig, noCloser, noClosee,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		closingCompleteMsg := &lnwire.ClosingComplete{
-			ChannelID:          env.ChanID,
-			CloserScript:       l.LocalDeliveryScript,
-			CloseeScript:       l.RemoteDeliveryScript,
-			FeeSatoshis:        absoluteFee,
-			LockTime:           env.BlockHeight,
-			ClosingSigs:        closingSigs,
-			TaprootClosingSigs: taprootClosingSigs,
-		}
-
-		// TODO(roasbeef): type alias for protocol event
-		sendEvent := protofsm.DaemonEventSet{&protofsm.SendMsgEvent[ProtocolEvent]{ //nolint:ll
-			TargetPeer: env.ChanPeer,
-			Msgs:       []lnwire.Message{closingCompleteMsg},
-		}}
-
-		chancloserLog.Infof("ChannelPoint(%v): sending closing sig "+
-			"to remote party, fee_sats=%v", env.ChanPoint,
-			absoluteFee)
-
-		// For taproot channels, stash the full MusigPartialSig so
-		// LocalOfferSent can combine signatures without re-signing.
-		var localMusigSig fn.Option[lnwallet.MusigPartialSig]
-		if musigPartialSig != nil {
-			localMusigSig = fn.Some(*musigPartialSig)
-		}
-
-		return &CloseStateTransition{
-			NextState: &LocalOfferSent{
-				ProposedFee:       absoluteFee,
-				ProposedFeeRate:   msg.TargetFeeRate,
-				LocalSig:          wireSig,
-				LocalMusigSig:     localMusigSig,
-				CloseChannelTerms: l.CloseChannelTerms,
-			},
-			NewEvents: fn.Some(RbfEvent{
-				ExternalEvents: sendEvent,
-			}),
-		}, nil
+		return l.processSendOffer(msg.TargetFeeRate, env)
 	}
 
 	return nil, fmt.Errorf("%w: received %T while in LocalCloseStart",
 		ErrInvalidStateTransition, event)
+}
+
+// processSendOffer attempts to construct and send a closing_complete offer at
+// targetFeeRate, or transitions to CloseErr if the local balance cannot cover
+// the fee.
+func (l *LocalCloseStart) processSendOffer(targetFeeRate chainfee.SatPerVByte,
+	env *Environment) (*CloseStateTransition, error) {
+	// First, we'll figure out the absolute fee rate we should pay
+	// given the state of the local/remote outputs, and any aux
+	// outputs the close transaction will carry.
+	localTxOut, remoteTxOut := l.DeriveCloseTxOuts()
+	auxShape, err := env.auxCloseShape(l.CloseChannelTerms)
+	if err != nil {
+		return nil, err
+	}
+	absoluteFee := env.FeeEstimator.EstimateFee(
+		env.ChanType, localTxOut, remoteTxOut,
+		auxShapeTxOuts(auxShape),
+		targetFeeRate.FeePerKWeight(),
+	)
+
+	// If we can't actually pay for fees here, then we'll just do a
+	// noop back to the same state to await a new fee rate.
+	if !env.localCanPayFees(l.CloseChannelTerms, absoluteFee) {
+		chancloserLog.Infof("ChannelPoint(%v): unable to pay "+
+			"fee=%v with local balance %v, skipping "+
+			"closing_complete", env.ChanPoint, absoluteFee,
+			l.LocalBalance)
+
+		return &CloseStateTransition{
+			NextState: &CloseErr{
+				CloseChannelTerms: l.CloseChannelTerms,
+				Party:             lntypes.Local,
+				ErrState: NewErrStateCantPayForFee(
+					l.LocalBalance.ToSatoshis(),
+					absoluteFee,
+				),
+			},
+		}, nil
+	}
+
+	// Now that we know what fee we want to pay, we'll create a new
+	// signature over our co-op close transaction. For our
+	// proposals, we'll just always use the known RBF sequence
+	// value.
+	localScript := l.LocalDeliveryScript
+
+	var closeOpts []lnwallet.ChanCloseOpt
+	closeOpts = append(closeOpts,
+		lnwallet.WithCustomSequence(mempool.MaxRBFSequence),
+		lnwallet.WithCustomPayer(lntypes.Local),
+	)
+
+	// For taproot channels, we need to use the LocalMusigSession
+	// for signing when we're the closer (sending closing_complete).
+	if env.IsTaproot() {
+		// Initialize with the remote's closee nonce for
+		// signing. This may be using the very first nonce they
+		// send in shutdown, or the nonce they sent in
+		// ClosingSig after responding to our prior offer.
+		initLocalMusigCloseeNonce(
+			env, l.NonceState.RemoteCloseeNonce,
+		)
+
+		// Generate our JIT closer nonce. This sets the internal
+		// localNonce field in LocalMusigSession.
+		_, err := env.LocalMusigSession.ClosingNonce()
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate "+
+				"JIT closer nonce: %w", err)
+		}
+
+		musigOpts, err := env.LocalMusigSession.ProposalClosingOpts()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get musig "+
+				"closing opts: %w", err)
+		}
+		closeOpts = append(closeOpts, musigOpts...)
+	}
+
+	// For an aux channel, the close transaction carries the aux
+	// outputs of the negotiation.
+	closeOpts = append(closeOpts, auxCloseOpts(l.auxOutputs())...)
+
+	rawSig, closeTx, closeBalance, err := env.CloseSigner.CreateCloseProposal( //nolint:ll
+		absoluteFee, localScript, l.RemoteDeliveryScript,
+		closeOpts...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create close "+
+			"proposal: %w", err)
+	}
+
+	// The aux closer signed its asset state for the outputs of the
+	// aux close template, so the transaction we offer needs to
+	// carry exactly those.
+	if err := l.checkAuxCloseTemplate(closeTx); err != nil {
+		return nil, err
+	}
+
+	// Depending on the channel type, we'll be encoding a normal
+	// sig, or a musig2 partial sig.
+	var (
+		wireSig         lnwire.Sig
+		musigPartialSig *lnwallet.MusigPartialSig
+	)
+
+	// Depending on the channel type, we'll either have a partial
+	// signature, or a regular signature.
+	switch {
+	case env.IsTaproot():
+		var ok bool
+		musigPartialSig, ok = rawSig.(*lnwallet.MusigPartialSig)
+		if !ok {
+			return nil, fmt.Errorf("expected "+
+				"MusigPartialSig for taproot "+
+				"channel, got %T", rawSig)
+		}
+
+		// Convert to schnorr shell format for wire sig.
+		schnorrSig := musigPartialSig.ToSchnorrShell()
+		wireSig, err = lnwire.NewSigFromSignature(schnorrSig)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		// For non-taproot channels, use regular signature
+		// conversion.
+		wireSig, err = lnwire.NewSigFromSignature(rawSig)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	chancloserLog.Infof("closing w/ local_addr=%x, "+
+		"remote_addr=%x, fee=%v", localScript[:],
+		l.RemoteDeliveryScript[:], absoluteFee)
+
+	chancloserLog.Infof("proposing closing_tx=%v",
+		spew.Sdump(closeTx))
+
+	var noClosee, noCloser bool
+	switch {
+	case remoteTxOut == nil:
+		noClosee = true
+	case closeBalance < lnwallet.DustLimitForSize(len(localScript)):
+		noCloser = true
+	}
+
+	// Create the appropriate signature structures based on channel
+	// type.
+	closingSigs, taprootClosingSigs, err := encodeClosingSignatures(
+		env, wireSig, musigPartialSig, noCloser, noClosee,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	closingCompleteMsg := &lnwire.ClosingComplete{
+		ChannelID:          env.ChanID,
+		CloserScript:       l.LocalDeliveryScript,
+		CloseeScript:       l.RemoteDeliveryScript,
+		FeeSatoshis:        absoluteFee,
+		LockTime:           env.BlockHeight,
+		ClosingSigs:        closingSigs,
+		TaprootClosingSigs: taprootClosingSigs,
+	}
+
+	// TODO(roasbeef): type alias for protocol event
+	sendEvent := protofsm.DaemonEventSet{&protofsm.SendMsgEvent[ProtocolEvent]{ //nolint:ll
+		TargetPeer: env.ChanPeer,
+		Msgs:       []lnwire.Message{closingCompleteMsg},
+	}}
+
+	chancloserLog.Infof("ChannelPoint(%v): sending closing sig "+
+		"to remote party, fee_sats=%v", env.ChanPoint,
+		absoluteFee)
+
+	// For taproot channels, stash the full MusigPartialSig so
+	// LocalOfferSent can combine signatures without re-signing.
+	var localMusigSig fn.Option[lnwallet.MusigPartialSig]
+	if musigPartialSig != nil {
+		localMusigSig = fn.Some(*musigPartialSig)
+	}
+
+	return &CloseStateTransition{
+		NextState: &LocalOfferSent{
+			ProposedFee:       absoluteFee,
+			ProposedFeeRate:   targetFeeRate,
+			LocalSig:          wireSig,
+			LocalMusigSig:     localMusigSig,
+			CloseChannelTerms: l.CloseChannelTerms,
+		},
+		NewEvents: fn.Some(RbfEvent{
+			ExternalEvents: sendEvent,
+		}),
+	}, nil
 }
 
 // selectTaprootPartialSigWithNonce selects the PartialSigWithNonce to use from
@@ -1361,7 +1612,7 @@ func selectTaprootPartialSigWithNonce(
 func createClosingSigMessage(env *Environment, wireSig lnwire.Sig,
 	localSig input.Signature,
 	localScript, remoteScript lnwire.DeliveryAddress, fee btcutil.Amount,
-	lockTime uint32, noClosee bool) (*lnwire.ClosingSig, error) {
+	lockTime uint32, variant closeSigVariant) (*lnwire.ClosingSig, error) {
 
 	var (
 		closingSigs        lnwire.ClosingSigs
@@ -1384,11 +1635,16 @@ func createClosingSigMessage(env *Environment, wireSig lnwire.Sig,
 		wireSigWithNonce := musigSig.ToWireSig()
 		partialSig := wireSigWithNonce.PartialSig
 
-		if noClosee {
+		switch variant {
+		case closeSigCloserOnly:
 			taprootPartialSigs.CloserNoClosee = tlv.SomeRecordT(
 				tlv.NewRecordT[tlv.TlvType5](partialSig),
 			)
-		} else {
+		case closeSigCloseeOnly:
+			taprootPartialSigs.NoCloserClosee = tlv.SomeRecordT(
+				tlv.NewRecordT[tlv.TlvType6](partialSig),
+			)
+		default:
 			taprootPartialSigs.CloserAndClosee = tlv.SomeRecordT(
 				tlv.NewRecordT[tlv.TlvType7](partialSig),
 			)
@@ -1410,11 +1666,16 @@ func createClosingSigMessage(env *Environment, wireSig lnwire.Sig,
 		)
 	} else {
 		// Non-taproot: use regular signatures.
-		if noClosee {
+		switch variant {
+		case closeSigCloserOnly:
 			closingSigs.CloserNoClosee = newSigTlv[tlv.TlvType1](
 				wireSig,
 			)
-		} else {
+		case closeSigCloseeOnly:
+			closingSigs.NoCloserClosee = newSigTlv[tlv.TlvType2](
+				wireSig,
+			)
+		default:
 			closingSigs.CloserAndClosee = newSigTlv[tlv.TlvType3](
 				wireSig,
 			)
@@ -1589,6 +1850,10 @@ func (l *LocalOfferSent) ProcessEvent(event ProtocolEvent, env *Environment,
 		}
 		closeOpts = append(closeOpts, musigOpts...)
 
+		// The aux outputs are the ones we signed for in our offer, so
+		// we complete the very same transaction.
+		closeOpts = append(closeOpts, auxCloseOpts(l.auxOutputs())...)
+
 		// Now that we have their signature, we'll attempt to validate
 		// it, then extract a valid closing signature from it.
 		closeTx, _, err := env.CloseSigner.CompleteCooperativeClose(
@@ -1632,6 +1897,22 @@ func (l *LocalOfferSent) ProcessEvent(event ProtocolEvent, env *Environment,
 			lnutils.SpewLogClosure(closeTx),
 		)
 
+		var internalEvents []ProtocolEvent
+		l.PendingOffer.WhenSome(func(offer PendingLocalOffer) {
+			internalEvents = append(
+				internalEvents, &SendOfferEvent{
+					TargetFeeRate: offer.TargetFeeRate,
+				},
+			)
+		})
+
+		newEvents := protofsm.EmittedEvent[ProtocolEvent]{
+			ExternalEvents: broadcastEvent,
+		}
+		if len(internalEvents) > 0 {
+			newEvents.InternalEvent = internalEvents
+		}
+
 		return &CloseStateTransition{
 			NextState: &ClosePending{
 				CloseTx:           closeTx,
@@ -1639,9 +1920,32 @@ func (l *LocalOfferSent) ProcessEvent(event ProtocolEvent, env *Environment,
 				CloseChannelTerms: l.CloseChannelTerms,
 				Party:             lntypes.Local,
 			},
-			NewEvents: fn.Some(protofsm.EmittedEvent[ProtocolEvent]{
-				ExternalEvents: broadcastEvent,
-			}),
+			NewEvents: fn.Some(newEvents),
+		}, nil
+
+	case *LocalCloseReq:
+		nextState := *l
+		nextState.PendingOffer = fn.Some(PendingLocalOffer{
+			TargetFeeRate: msg.TargetFeeRate.UnwrapOr(
+				env.DefaultFeeRate,
+			),
+			Seq: msg.Seq,
+		})
+
+		return &CloseStateTransition{
+			NextState: &nextState,
+		}, nil
+
+	case *CancelPendingOffer:
+		nextState := *l
+		nextState.PendingOffer.WhenSome(func(offer PendingLocalOffer) {
+			if offer.Seq == msg.Seq {
+				nextState.PendingOffer = fn.None[PendingLocalOffer]() //nolint:ll
+			}
+		})
+
+		return &CloseStateTransition{
+			NextState: &nextState,
 		}, nil
 	}
 
@@ -1877,33 +2181,42 @@ func validateSigFields(sigFields SigFieldSet, localIsDust bool) error {
 	return nil
 }
 
+// closeSigVariant identifies the outputs covered by a closing signature.
+type closeSigVariant uint8
+
+const (
+	closeSigBoth closeSigVariant = iota
+	closeSigCloserOnly
+	closeSigCloseeOnly
+)
+
 // selectAndExtractSig selects the appropriate signature field based on BOLT
 // spec priority and extracts the signature and nonce.
 func selectAndExtractSig(
 	fields SigFieldSet, localIsDust bool,
-) (lnwire.Sig, fn.Option[lnwire.Musig2Nonce], bool,
+) (lnwire.Sig, fn.Option[lnwire.Musig2Nonce], closeSigVariant,
 	error) {
 
 	// Select which field to use based on BOLT spec priority.
 	var (
 		selectedField fn.Option[SigType]
-		isNoClosee    bool
+		variant       closeSigVariant
 	)
 
 	if localIsDust {
 		// Spec step 1: Local output is dust, use
 		// CloserNoClosee.
 		selectedField = fields.CloserNoClosee
-		isNoClosee = true
+		variant = closeSigCloserOnly
 	} else {
 		// Spec step 3: Prefer CloserAndClosee if present.
 		if fields.CloserAndClosee.IsSome() {
 			selectedField = fields.CloserAndClosee
-			isNoClosee = false
+			variant = closeSigBoth
 		} else {
 			// Spec step 4: Fallback to NoCloserClosee.
 			selectedField = fields.NoCloserClosee
-			isNoClosee = false
+			variant = closeSigCloseeOnly
 		}
 	}
 
@@ -1911,7 +2224,7 @@ func selectAndExtractSig(
 	sigType, err := selectedField.UnwrapOrErr(ErrNoSig)
 	if err != nil {
 		return lnwire.Sig{}, fn.None[lnwire.Musig2Nonce](),
-			false, err
+			closeSigBoth, err
 	}
 
 	// Check if this is a taproot signature (Right side of
@@ -1931,7 +2244,7 @@ func selectAndExtractSig(
 		sig = partialSigToWireSig(ps.PartialSig)
 	})
 
-	return sig, nonce, isNoClosee, nil
+	return sig, nonce, variant, nil
 }
 
 // extractSigAndNonceFromClosingComplete extracts signature and optional
@@ -1943,7 +2256,7 @@ func selectAndExtractSig(
 func extractSigAndNonceFromClosingComplete(
 	msg lnwire.ClosingComplete,
 	localIsDust, isTaproot bool,
-) (lnwire.Sig, fn.Option[lnwire.Musig2Nonce], bool,
+) (lnwire.Sig, fn.Option[lnwire.Musig2Nonce], closeSigVariant,
 	error) {
 
 	// First, parse the message to extract which signature fields are
@@ -1955,33 +2268,38 @@ func extractSigAndNonceFromClosingComplete(
 	// have regular signatures.
 	switch {
 	case isTaproot && !fields.IsTaproot() && fields.HasAnySig():
-		return lnwire.Sig{}, fn.None[lnwire.Musig2Nonce](), false,
-			fmt.Errorf("taproot channel requires taproot " +
-				"signatures, got regular signatures")
+		return lnwire.Sig{}, fn.None[lnwire.Musig2Nonce](),
+			closeSigBoth, fmt.Errorf(
+				"taproot channel requires taproot " +
+					"signatures, got regular signatures",
+			)
 
 	case !isTaproot && fields.IsTaproot():
-		return lnwire.Sig{}, fn.None[lnwire.Musig2Nonce](), false,
-			fmt.Errorf("non-taproot channel requires regular " +
-				"signatures, got taproot signatures")
+		return lnwire.Sig{}, fn.None[lnwire.Musig2Nonce](),
+			closeSigBoth, fmt.Errorf(
+				"non-taproot channel requires regular " +
+					"signatures, got taproot signatures",
+			)
 	}
 
 	// Next, validate that the parsed fields conform to BOLT spec
 	// requirements based on our (closee's) output dust status.
 	if err := validateSigFields(fields, localIsDust); err != nil {
-		return lnwire.Sig{}, fn.None[lnwire.Musig2Nonce](), false, err
+		return lnwire.Sig{}, fn.None[lnwire.Musig2Nonce](),
+			closeSigBoth, err
 	}
 
 	// Finally, select and extract the appropriate signature
 	// based on BOLT spec priority.
-	sig, nonce, isNoClosee, err := selectAndExtractSig(
+	sig, nonce, variant, err := selectAndExtractSig(
 		fields, localIsDust,
 	)
 	if err != nil {
 		return lnwire.Sig{}, fn.None[lnwire.Musig2Nonce](),
-			false, err
+			closeSigBoth, err
 	}
 
-	return sig, nonce, isNoClosee, nil
+	return sig, nonce, variant, nil
 }
 
 // ProcessEvent implements the state transition function for the
@@ -2009,9 +2327,10 @@ func (l *RemoteCloseStart) ProcessEvent(event ProtocolEvent, env *Environment,
 		// Extract the signature and JIT nonce from the ClosingComplete
 		// message. This function parses, validates, and selects the
 		// appropriate signature per BOLT spec.
-		sig, jitNonce, noClosee, err := extractSigAndNonceFromClosingComplete( //nolint:ll
-			msg.SigMsg, l.LocalAmtIsDust(), env.IsTaproot(),
-		)
+		sig, jitNonce, variant, err :=
+			extractSigAndNonceFromClosingComplete(
+				msg.SigMsg, l.LocalAmtIsDust(), env.IsTaproot(),
+			)
 		if err != nil {
 			return nil, err
 		}
@@ -2020,6 +2339,13 @@ func (l *RemoteCloseStart) ProcessEvent(event ProtocolEvent, env *Environment,
 			lnwallet.WithCustomSequence(mempool.MaxRBFSequence),
 			lnwallet.WithCustomLockTime(msg.SigMsg.LockTime),
 			lnwallet.WithCustomPayer(lntypes.Remote),
+		}
+
+		if variant == closeSigCloseeOnly {
+			chanOpts = append(
+				chanOpts,
+				lnwallet.WithOmittedRemoteCloseOutput(),
+			)
 		}
 
 		var remoteSig input.Signature
@@ -2034,7 +2360,8 @@ func (l *RemoteCloseStart) ProcessEvent(event ProtocolEvent, env *Environment,
 			// This must happen before ProposalClosingOpts() which
 			// requires the nonce to be set.
 			remoteSig, err = processRemoteTaprootSig(
-				env, msg.SigMsg, jitNonce, noClosee,
+				env, msg.SigMsg, jitNonce,
+				variant == closeSigCloserOnly,
 			)
 			if err != nil {
 				return nil, err
@@ -2060,6 +2387,10 @@ func (l *RemoteCloseStart) ProcessEvent(event ProtocolEvent, env *Environment,
 			"local_addr=%x, remote_addr=%x, fee=%v, locktime=%v",
 			l.LocalDeliveryScript[:], l.RemoteDeliveryScript[:],
 			msg.SigMsg.FeeSatoshis, msg.SigMsg.LockTime)
+
+		// For an aux channel, the close transaction carries the aux
+		// outputs of the negotiation.
+		chanOpts = append(chanOpts, auxCloseOpts(l.auxOutputs())...)
 
 		// Now that we have the remote sig, we'll sign the version they
 		// signed, then attempt to complete the cooperative close
@@ -2088,6 +2419,13 @@ func (l *RemoteCloseStart) ProcessEvent(event ProtocolEvent, env *Environment,
 				"to complete coop close: %w", err)
 		}
 
+		// The aux closer signed its asset state for the outputs of the
+		// aux close template. If the fee the remote party pays drops
+		// or merges away one of them, we don't sign the transaction.
+		if err := l.checkAuxCloseTemplate(closeTx); err != nil {
+			return nil, err
+		}
+
 		chancloserLog.Infof("ChannelPoint(%v): received sig (fee=%v "+
 			"sats) from remote party, signing new tx=%v",
 			env.ChanPoint, msg.SigMsg.FeeSatoshis,
@@ -2110,7 +2448,7 @@ func (l *RemoteCloseStart) ProcessEvent(event ProtocolEvent, env *Environment,
 		closingSigMsg, err := createClosingSigMessage(
 			env, wireSig, localSig, l.LocalDeliveryScript,
 			l.RemoteDeliveryScript, msg.SigMsg.FeeSatoshis,
-			msg.SigMsg.LockTime, noClosee,
+			msg.SigMsg.LockTime, variant,
 		)
 		if err != nil {
 			return nil, err
@@ -2187,14 +2525,12 @@ func (c *ClosePending) ProcessEvent(event ProtocolEvent, env *Environment,
 	// transition to the LocalCloseStart state, so we can sign a new closing
 	// tx.
 	case *SendOfferEvent:
-		return &CloseStateTransition{
-			NextState: &LocalCloseStart{
-				CloseChannelTerms: c.CloseChannelTerms,
-			},
-			NewEvents: fn.Some(protofsm.EmittedEvent[ProtocolEvent]{
-				InternalEvent: []ProtocolEvent{msg},
-			}),
-		}, nil
+		return transitionToLocalOffer(c.CloseChannelTerms, msg)
+
+	case *LocalCloseReq:
+		return transitionToLocalOffer(c.CloseChannelTerms, &SendOfferEvent{ //nolint:ll
+			TargetFeeRate: msg.TargetFeeRate.UnwrapOr(env.DefaultFeeRate), //nolint:ll
+		})
 
 	// If we get an offer received event, then we're doing a state
 	// transition to the RemoteCloseStart, as the remote peer wants to sign
@@ -2239,14 +2575,12 @@ func (c *CloseErr) ProcessEvent(event ProtocolEvent, env *Environment,
 	// transition to the LocalCloseStart state, so we can sign a new closing
 	// tx.
 	case *SendOfferEvent:
-		return &CloseStateTransition{
-			NextState: &LocalCloseStart{
-				CloseChannelTerms: c.CloseChannelTerms,
-			},
-			NewEvents: fn.Some(protofsm.EmittedEvent[ProtocolEvent]{
-				InternalEvent: []ProtocolEvent{msg},
-			}),
-		}, nil
+		return transitionToLocalOffer(c.CloseChannelTerms, msg)
+
+	case *LocalCloseReq:
+		return transitionToLocalOffer(c.CloseChannelTerms, &SendOfferEvent{ //nolint:ll
+			TargetFeeRate: msg.TargetFeeRate.UnwrapOr(env.DefaultFeeRate), //nolint:ll
+		})
 
 	// If we get an offer received event, then we're doing a state
 	// transition to the RemoteCloseStart, as the remote peer wants to sign
@@ -2265,4 +2599,19 @@ func (c *CloseErr) ProcessEvent(event ProtocolEvent, env *Environment,
 			NextState: c,
 		}, nil
 	}
+}
+
+// transitionToLocalOffer transitions from a terminal or error peer state back
+// into LocalCloseStart with offer queued as an internal event.
+func transitionToLocalOffer(terms *CloseChannelTerms,
+	offer *SendOfferEvent) (*CloseStateTransition, error) {
+
+	return &CloseStateTransition{
+		NextState: &LocalCloseStart{
+			CloseChannelTerms: terms,
+		},
+		NewEvents: fn.Some(protofsm.EmittedEvent[ProtocolEvent]{
+			InternalEvent: []ProtocolEvent{offer},
+		}),
+	}, nil
 }

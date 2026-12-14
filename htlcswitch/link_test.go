@@ -41,6 +41,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/ticker"
 	"github.com/lightningnetwork/lnd/tlv"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1396,14 +1397,15 @@ func TestUpdateForwardingPolicy(t *testing.T) {
 	require.NoError(t, err, "unable to send payment")
 
 	// Carol's invoice should now be shown as settled as the payment
-	// succeeded.
-	invoice, err := n.carolServer.registry.LookupInvoice(
-		t.Context(), payResp,
-	)
-	require.NoError(t, err, "unable to get invoice")
-	if invoice.State != invpkg.ContractSettled {
-		t.Fatal("carol invoice haven't been settled")
-	}
+	// succeeded, once her settle is locked in.
+	require.Eventually(t, func() bool {
+		invoice, err := n.carolServer.registry.LookupInvoice(
+			t.Context(), payResp,
+		)
+
+		return err == nil && invoice.State == invpkg.ContractSettled
+	}, 5*time.Second, 10*time.Millisecond,
+		"carol invoice haven't been settled")
 
 	expectedAliceBandwidth := aliceBandwidthBefore - htlcAmt
 	if expectedAliceBandwidth != n.aliceChannelLink.Bandwidth() {
@@ -2235,17 +2237,19 @@ func newSingleLinkTestHarness(t *testing.T, chanAmt,
 		PendingCommitTicker:  ticker.New(time.Minute),
 		// Make the BatchSize and Min/MaxUpdateTimeout large enough
 		// to not trigger commit updates automatically during tests.
-		BatchSize:                  10000,
-		MinUpdateTimeout:           30 * time.Minute,
-		MaxUpdateTimeout:           40 * time.Minute,
-		MaxOutgoingCltvExpiry:      DefaultMaxOutgoingCltvExpiry,
-		MaxFeeAllocation:           DefaultMaxLinkFeeAllocation,
-		NotifyActiveLink:           func(wire.OutPoint) {},
-		NotifyActiveChannel:        func(wire.OutPoint) {},
-		NotifyChannelUpdate:        func(*cstate.OpenChannel) {},
-		NotifyInactiveChannel:      func(wire.OutPoint) {},
-		NotifyInactiveLinkEvent:    func(wire.OutPoint) {},
-		HtlcNotifier:               aliceSwitch.cfg.HtlcNotifier,
+		BatchSize:               10000,
+		MinUpdateTimeout:        30 * time.Minute,
+		MaxUpdateTimeout:        40 * time.Minute,
+		MaxOutgoingCltvExpiry:   DefaultMaxOutgoingCltvExpiry,
+		MaxFeeAllocation:        DefaultMaxLinkFeeAllocation,
+		NotifyActiveLink:        func(wire.OutPoint) {},
+		NotifyActiveChannel:     func(wire.OutPoint) {},
+		NotifyChannelUpdate:     func(*cstate.OpenChannel) {},
+		NotifyInactiveChannel:   func(wire.OutPoint) {},
+		NotifyInactiveLinkEvent: func(wire.OutPoint) {},
+		HtlcNotifier: invoiceRegistry.htlcNotifier(
+			aliceSwitch.cfg.HtlcNotifier,
+		),
 		GetAliases:                 getAliases,
 		ShouldFwdExpAccountability: func() bool { return true },
 	}
@@ -2446,6 +2450,20 @@ func updateState(batchTick chan time.Time, link *channelLink,
 	return nil
 }
 
+// requireDevBuild fails the test immediately if the binary was built without
+// the dev tag. Tests that set a hodl mask depend on it, since the production
+// hodl.Mask never reports a flag as active, so those tests otherwise only fail
+// later with an unrelated timeout or assertion. The tag is always set by make
+// unit and CI.
+func requireDevBuild(t *testing.T) {
+	t.Helper()
+
+	if !build.IsDevBuild() {
+		t.Fatalf("%s depends on hodl flags and must be run with "+
+			"'-tags=dev' (e.g. via 'make unit')", t.Name())
+	}
+}
+
 // TestChannelLinkBandwidthConsistency ensures that the reported bandwidth of a
 // given ChannelLink is properly updated in response to downstream messages
 // from the switch, and upstream messages from its channel peer.
@@ -2453,9 +2471,8 @@ func updateState(batchTick chan time.Time, link *channelLink,
 // TODO(roasbeef): add sync hook into packet processing so can eliminate all
 // sleep in this test and the one below
 func TestChannelLinkBandwidthConsistency(t *testing.T) {
-	if !build.IsDevBuild() {
-		t.Fatalf("htlcswitch tests must be run with '-tags dev")
-	}
+	requireDevBuild(t)
+
 	t.Parallel()
 
 	// TODO(roasbeef): replace manual bit twiddling with concept of
@@ -3239,9 +3256,7 @@ func TestChannelLinkTrimCircuitsPending(t *testing.T) {
 // TestChannelLinkTrimCircuitsNoCommit checks that the switch and link properly trim
 // circuits if the ADDs corresponding to open circuits are never committed.
 func TestChannelLinkTrimCircuitsNoCommit(t *testing.T) {
-	if !build.IsDevBuild() {
-		t.Fatalf("htlcswitch tests must be run with '-tags dev")
-	}
+	requireDevBuild(t)
 
 	t.Parallel()
 
@@ -4046,6 +4061,9 @@ func TestChannelRetransmission(t *testing.T) {
 		n = newThreeHopNetwork(ct, channels.aliceToBob, channels.bobToAlice,
 			channels.bobToCarol, channels.carolToBob, testStartingHeight)
 		n.firstBobChannelLink.cfg.Registry = bobRegistry
+		bobNotifier := n.bobServer.htlcSwitch.cfg.HtlcNotifier
+		n.firstBobChannelLink.cfg.HtlcNotifier =
+			bobRegistry.htlcNotifier(bobNotifier)
 		n.aliceServer.intersect(aliceInterceptor)
 		n.bobServer.intersect(bobInterceptor)
 
@@ -4838,12 +4856,17 @@ func (h *persistentLinkHarness) assertNumPendingNumOpenCircuits(
 func (h *persistentLinkHarness) trySignNextCommitment() {
 	select {
 	case h.batchTicker <- time.Now():
-		// Give the link enough time to process the request.
-		time.Sleep(time.Millisecond * 500)
-
 	case <-time.After(15 * time.Second):
 		h.t.Fatalf("did not initiate state transition")
 	}
+
+	// The tick is handed to the link's event loop over an unbuffered
+	// channel, and the loop takes its next event only after the tick has
+	// been handled in full. Registering a no-op commit hook is such an
+	// event, so once the call returns the commitment update attempt is
+	// complete.
+	err := h.coreLink.OnCommitOnce(h.t.Context(), Outgoing, func() {})
+	require.NoError(h.t, err)
 }
 
 // restartLink creates a new channel link from the given channel state, and adds
@@ -5494,6 +5517,8 @@ func testChannelLinkBatchPreimageWrite(t *testing.T, disconnect bool) {
 // references in the event that internal retransmission continues as a result of
 // not properly cleaning up Add/SettleFailRefs.
 func TestChannelLinkCleanupSpuriousResponses(t *testing.T) {
+	requireDevBuild(t)
+
 	t.Parallel()
 
 	const chanAmt = btcutil.SatoshiPerBitcoin * 5
@@ -7032,6 +7057,104 @@ func TestChannelLinkExitHopExpiryAtMaximum(t *testing.T) {
 	ctx.receiveCommitSigAliceToBob(0)
 }
 
+// mockFwdFilterStore injects a forwarding-marker failure while keeping all
+// other channel storage operations on the real database.
+type mockFwdFilterStore struct {
+	cstate.Store
+	mock.Mock
+}
+
+// SetFwdFilter returns the arranged persistence failure before the marker
+// can make any exit-hop callback eligible to release a preimage.
+func (m *mockFwdFilterStore) SetFwdFilter(channel *cstate.OpenChannel,
+	height uint64, filter *cstate.PkgFilter) error {
+
+	args := m.Called(channel, height, filter)
+
+	return args.Error(0)
+}
+
+// Embedding the real store keeps the fault limited to the replay marker.
+var _ cstate.Store = (*mockFwdFilterStore)(nil)
+
+// TestChannelLinkExitSettlePersistence checks that a failed replay-marker
+// write cannot release an invoice preimage or send a fulfill to the peer.
+func TestChannelLinkExitSettlePersistence(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a real invoice and channel, injecting a failure only in the
+	// incoming package marker write. All other storage operations still
+	// reach the actual channel database.
+	harness, err := newSingleLinkTestHarness(
+		t, btcutil.SatoshiPerBitcoin*5, 0,
+	)
+	require.NoError(t, err)
+	link, ok := harness.aliceLink.(*channelLink)
+	require.True(t, ok)
+	registry, ok := link.cfg.Registry.(*mockInvoiceRegistry)
+	require.True(t, ok)
+	peer, ok := link.cfg.Peer.(*mockPeer)
+	require.True(t, ok)
+	state := link.channel.State()
+	store := &mockFwdFilterStore{
+		Store: state.Db,
+	}
+	store.On("SetFwdFilter", state, uint64(1),
+		mock.AnythingOfType("*chanstate.PkgFilter")).
+		Return(fmt.Errorf("marker write failed")).Once()
+	state.Db = store
+	t.Cleanup(func() {
+		store.AssertExpectations(t)
+	})
+	failed := make(chan LinkFailureError, 1)
+	link.cfg.OnChannelFailure = func(_ lnwire.ChannelID,
+		_ lnwire.ShortChannelID, failure LinkFailureError) {
+
+		failed <- failure
+	}
+	htlc, invoice := generateHtlcAndInvoice(t, 0)
+	err = registry.AddInvoice(t.Context(), *invoice, htlc.PaymentHash)
+	require.NoError(t, err)
+	require.NoError(t, harness.start())
+	t.Cleanup(harness.aliceLink.Stop)
+	ctx := linkTestContext{
+		t:           t,
+		aliceSwitch: harness.aliceSwitch,
+		aliceLink:   harness.aliceLink,
+		aliceMsgs:   peer.sentMsgs,
+		bobChannel:  harness.bobChannel,
+	}
+
+	// Act by locking in the incoming HTLC through the normal commitment
+	// exchange, causing the link to process its forwarding package.
+	ctx.sendHtlcBobToAlice(htlc)
+	ctx.sendCommitSigBobToAlice(1)
+	ctx.receiveRevAndAckAliceToBob()
+	ctx.receiveCommitSigAliceToBob(1)
+	ctx.sendRevAndAckBobToAlice()
+
+	// Assert the persistence failure is observed before inspecting invoice
+	// state. Join the link before draining peer messages so a late fulfill
+	// cannot hide behind an immediate empty-channel observation.
+	select {
+	case failure := <-failed:
+		require.Equal(t, ErrInternalError, failure.code)
+	case <-time.After(wait.DefaultTimeout):
+		t.Fatal("missing marker failure")
+	}
+	harness.aliceLink.Stop()
+	for len(peer.sentMsgs) > 0 {
+		msg := <-peer.sentMsgs
+		_, fulfilled := msg.(*lnwire.UpdateFulfillHTLC)
+		require.False(t, fulfilled)
+	}
+	stored, err := registry.LookupInvoice(t.Context(), htlc.PaymentHash)
+	require.NoError(t, err)
+	require.Equal(t, invpkg.ContractOpen, stored.State)
+	require.Empty(t, stored.Htlcs)
+	require.Zero(t, stored.AmtPaid)
+}
+
 // TestChannelLinkRevocationWindowRegular asserts that htlcs paying to a regular
 // invoice are settled even if the revocation window gets exhausted.
 func TestChannelLinkRevocationWindowRegular(t *testing.T) {
@@ -7420,6 +7543,8 @@ func TestPendingCommitTicker(t *testing.T) {
 // TestPipelineSettle tests that a link should only pipeline a settle if the
 // related add is fully locked-in meaning it is on both sides' commitment txns.
 func TestPipelineSettle(t *testing.T) {
+	requireDevBuild(t)
+
 	t.Parallel()
 
 	const chanAmt = btcutil.SatoshiPerBitcoin * 5
@@ -8068,4 +8193,51 @@ func TestTotalForwardingFee(t *testing.T) {
 			require.Equal(t, test.want, got)
 		})
 	}
+}
+
+// TestChannelLinkUpdateShortChanIDStaleWrite asserts that the confirmed SCID of
+// a zero-conf channel survives a commitment update that the link persists
+// from its own channel state after the funding manager stored the SCID through
+// a different instance of that state. Such a write puts the link's stale zero
+// SCID back on disk, so the link must not only reload the SCID from disk.
+func TestChannelLinkUpdateShortChanIDStaleWrite(t *testing.T) {
+	t.Parallel()
+
+	const chanAmt = btcutil.SatoshiPerBitcoin * 5
+	const chanReserve = btcutil.SatoshiPerBitcoin * 1
+	harness, err := newSingleLinkTestHarness(t, chanAmt, chanReserve)
+	require.NoError(t, err)
+
+	link, ok := harness.aliceLink.(*channelLink)
+	require.True(t, ok)
+	linkState := link.channel.State()
+
+	realScid := lnwire.ShortChannelID{
+		BlockHeight: 500,
+		TxIndex:     1,
+	}
+
+	// The funding manager holds its own instance of the channel state,
+	// and stores the confirmed SCID through it.
+	fundingChan, err := harness.aliceRestore()
+	require.NoError(t, err)
+	require.NoError(t, fundingChan.State().MarkRealScid(realScid))
+
+	// Before the link is told about it, it persists a commitment update,
+	// which rewrites the channel info from its own state, where the SCID
+	// is still zero.
+	commit := linkState.LocalCommitment
+	_, err = linkState.UpdateCommitment(&commit, nil)
+	require.NoError(t, err)
+
+	_, err = link.UpdateShortChanID(realScid)
+	require.NoError(t, err)
+
+	// The link's state carries the confirmed SCID, and so does the state
+	// on disk.
+	require.Equal(t, realScid, linkState.ZeroConfRealScid())
+
+	diskChan, err := harness.aliceRestore()
+	require.NoError(t, err)
+	require.Equal(t, realScid, diskChan.State().ZeroConfRealScid())
 }

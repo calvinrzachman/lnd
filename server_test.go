@@ -3,21 +3,34 @@ package lnd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/aliasmgr"
+	"github.com/lightningnetwork/lnd/chainio"
+	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/chainreg"
+	"github.com/lightningnetwork/lnd/channeldb"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	models "github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lntest/mock"
+	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/peer"
+	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/signal"
 	"github.com/lightningnetwork/lnd/tor"
+	testifymock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -499,4 +512,396 @@ func TestLivenessMonitorExitCodes(t *testing.T) {
 			}, 5*time.Second, 10*time.Millisecond)
 		})
 	}
+}
+
+// TestOfferChains checks that a mainnet offer has no offer_chains and that an
+// offer on another chain names that chain.
+func TestOfferChains(t *testing.T) {
+	t.Parallel()
+
+	mainnet := *chaincfg.MainNetParams.GenesisHash
+	require.Nil(t, offerChains(mainnet))
+
+	regtest := *chaincfg.RegressionNetParams.GenesisHash
+	require.Equal(t, [][32]byte{regtest}, offerChains(regtest))
+}
+
+// TestConnectToConfigPeersAlreadyConnected asserts that a peer given via the
+// addpeer config option that is already connected does not cause an error, as
+// this happens when the peer connects to us before we connect to it.
+func TestConnectToConfigPeersAlreadyConnected(t *testing.T) {
+	t.Parallel()
+
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	pub := priv.PubKey().SerializeCompressed()
+	connected := fmt.Sprintf("%x@127.0.0.1:9735", pub)
+
+	s := &server{
+		cfg: &Config{
+			AddPeers:        []string{connected},
+			net:             &tor.ClearNet{},
+			Dev:             &lncfg.DevConfig{},
+			ActiveNetParams: chainreg.BitcoinRegTestNetParams,
+		},
+		peersByPub: map[string]*peer.Brontide{
+			string(pub): {},
+		},
+	}
+
+	require.NoError(t, s.connectToConfigPeers())
+
+	// The connected peer must not end the loop early, so an invalid entry
+	// after it is still reached and is fatal.
+	s.cfg.AddPeers = []string{connected, "invalid"}
+	require.Error(t, s.connectToConfigPeers())
+}
+
+func TestResolveSelfNodeAlias(t *testing.T) {
+	t.Parallel()
+
+	vertex := route.Vertex{2, 1, 2, 3}
+	const defaultAlias = "02010203000000000000"
+
+	for _, tc := range []struct {
+		name       string
+		configured string
+		stored     string
+		want       string
+	}{
+		{name: "fresh node", want: defaultAlias},
+		{
+			name: "valid stored alias", stored: "my node",
+			want: "my node",
+		},
+		{
+			name: "legacy stored alias", stored: "my\tnode",
+			want: defaultAlias,
+		},
+		{
+			name: "configured override", configured: "override",
+			stored: "my\tnode", want: "override",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			alias, err := resolveSelfNodeAlias(
+				tc.configured, tc.stored, vertex,
+			)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, alias.String())
+		})
+	}
+
+	_, err := resolveSelfNodeAlias("invalid\talias", "valid", vertex)
+	require.ErrorContains(t, err, "invalid configured alias")
+}
+
+func TestPrunePersistentPeerConnection(t *testing.T) {
+	t.Parallel()
+
+	db := channeldb.OpenForTesting(t, t.TempDir()).ChannelStateDB()
+	channel, _, err := lnwallet.CreateTestChannels(
+		t, channeldb.SingleFunderTweaklessBit,
+	)
+	require.NoError(t, err)
+
+	pending := channel.State()
+	pending.Db = db
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9735}
+	require.NoError(t, pending.SyncPending(addr, 100))
+	key := route.NewVertex(pending.IdentityPub)
+	pubKey := string(key[:])
+
+	// The pending channel is persisted and registered for reconnection
+	// before the access manager receives its pending-open notification.
+	s := &server{
+		chanStateDB:     db,
+		persistentPeers: map[string]bool{pubKey: false},
+	}
+	s.prunePersistentPeerConnection(key)
+	require.Contains(t, s.persistentPeers, pubKey)
+
+	require.NoError(t, pending.CloseChannel(
+		&channeldb.ChannelCloseSummary{
+			ChanPoint: pending.FundingOutpoint,
+			RemotePub: pending.IdentityPub,
+			CloseType: channeldb.FundingCanceled,
+		},
+		channeldb.ChanStatusLocalCloseInitiator,
+	))
+	s.prunePersistentPeerConnection(key)
+	require.NotContains(t, s.persistentPeers, pubKey)
+
+	s.persistentPeers[pubKey] = true
+	s.prunePersistentPeerConnection(key)
+	require.Contains(t, s.persistentPeers, pubKey)
+}
+
+// walletBlockSyncMock mocks WaitForBlock on lnwallet.WalletController for
+// testing walletBlockSyncConsumer.
+type walletBlockSyncMock struct {
+	lnwallet.WalletController
+
+	testifymock.Mock
+}
+
+// WaitForBlock delegates to the configured mock expectation.
+func (w *walletBlockSyncMock) WaitForBlock(ctx context.Context, height int32,
+	hash chainhash.Hash) error {
+
+	args := w.Called(ctx, height, hash)
+
+	return args.Error(0)
+}
+
+// TestWalletBlockSyncConsumerSuccess verifies that walletBlockSyncConsumer
+// forwards the beat height and hash to WalletController.WaitForBlock, reports
+// its name, and returns nil.
+func TestWalletBlockSyncConsumerSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a WalletController mock expecting block 905 and its hash on
+	// ProcessBlock.
+	targetHash := chainhash.Hash{0xab}
+	walletMock := &walletBlockSyncMock{}
+	t.Cleanup(func() {
+		walletMock.AssertExpectations(t)
+	})
+
+	walletMock.On(
+		"WaitForBlock", testifymock.Anything, int32(905), targetHash,
+	).Return(nil).Once()
+
+	quit := make(chan struct{})
+	consumer := &walletBlockSyncConsumer{
+		wallet:  walletMock,
+		timeout: time.Second,
+		quit:    quit,
+	}
+	beat := chainio.NewBeat(chainntnfs.BlockEpoch{
+		Height: 905,
+		Hash:   &targetHash,
+	})
+
+	// Process the blockbeat through the WalletBlockSync consumer.
+	name := consumer.Name()
+	err := consumer.ProcessBlock(beat)
+
+	// Assert the consumer reports its name and returns nil after waiting.
+	require.Equal(t, "WalletBlockSync", name)
+	require.NoError(t, err)
+}
+
+// TestWalletBlockSyncConsumerTimeoutProceeds verifies that WaitForBlock
+// deadline expiration or server shutdown cancellation never returns an error
+// from ProcessBlock so downstream blockbeat consumers always continue.
+func TestWalletBlockSyncConsumerTimeoutProceeds(t *testing.T) {
+	t.Parallel()
+
+	t.Run("waiter deadline proceeds without aborting dispatcher",
+		func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a WaitForBlock mock that blocks until
+			// ProcessBlock's timeout cancels ctx.
+			targetHash := chainhash.Hash{0xcd}
+			var observedErr error
+			walletMock := &walletBlockSyncMock{}
+			t.Cleanup(func() {
+				walletMock.AssertExpectations(t)
+			})
+
+			walletMock.On(
+				"WaitForBlock", testifymock.Anything,
+				int32(844), targetHash,
+			).Run(func(args testifymock.Arguments) {
+				ctx, ok := args.Get(0).(context.Context)
+				require.True(t, ok)
+
+				<-ctx.Done()
+				observedErr = ctx.Err()
+			}).Return(context.DeadlineExceeded).Once()
+
+			quit := make(chan struct{})
+			consumer := &walletBlockSyncConsumer{
+				wallet:  walletMock,
+				timeout: 15 * time.Millisecond,
+				quit:    quit,
+			}
+			beat := chainio.NewBeat(chainntnfs.BlockEpoch{
+				Height: 844,
+				Hash:   &targetHash,
+			})
+
+			// Process the blockbeat until timeout expires.
+			err := consumer.ProcessBlock(beat)
+
+			// Assert ProcessBlock returns nil after the real
+			// context deadline fired.
+			require.NoError(t, err)
+			require.ErrorIs(
+				t, observedErr, context.DeadlineExceeded,
+			)
+		})
+
+	t.Run("shutdown quit closes waiter context and returns nil",
+		func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a closed quit channel simulating daemon
+			// shutdown and block WaitForBlock until ctx closes.
+			targetHash := chainhash.Hash{0xef}
+			var observedErr error
+			walletMock := &walletBlockSyncMock{}
+			t.Cleanup(func() {
+				walletMock.AssertExpectations(t)
+			})
+
+			walletMock.On(
+				"WaitForBlock", testifymock.Anything,
+				int32(905), targetHash,
+			).Run(func(args testifymock.Arguments) {
+				ctx, ok := args.Get(0).(context.Context)
+				require.True(t, ok)
+
+				<-ctx.Done()
+				observedErr = ctx.Err()
+			}).Return(context.Canceled).Once()
+
+			quit := make(chan struct{})
+			close(quit)
+
+			consumer := &walletBlockSyncConsumer{
+				wallet:  walletMock,
+				timeout: time.Second,
+				quit:    quit,
+			}
+			beat := chainio.NewBeat(chainntnfs.BlockEpoch{
+				Height: 905,
+				Hash:   &targetHash,
+			})
+
+			// Process the blockbeat after shutdown was signaled.
+			err := consumer.ProcessBlock(beat)
+
+			// Assert ProcessBlock returns nil and propagated the
+			// canceled quit context to WaitForBlock.
+			require.NoError(t, err)
+			require.ErrorIs(t, observedErr, context.Canceled)
+		})
+}
+
+// startupResetWalletMock mocks btcwallet.ManagedWallet operations for testing
+// startup unconfirmed tx cleanup.
+type startupResetWalletMock struct {
+	btcwallet.ManagedWallet
+
+	testifymock.Mock
+}
+
+// ListTxns delegates to the configured mock expectation.
+func (w *startupResetWalletMock) ListTxns(ctx context.Context,
+	query wallet.TxQuery) ([]*wallet.TxDetail, error) {
+
+	args := w.Called(ctx, query)
+	txns, _ := args.Get(0).([]*wallet.TxDetail)
+
+	return txns, args.Error(1)
+}
+
+// DeleteUnconfirmedTx delegates to the configured mock expectation.
+func (w *startupResetWalletMock) DeleteUnconfirmedTx(ctx context.Context,
+	hash chainhash.Hash) error {
+
+	args := w.Called(ctx, hash)
+
+	return args.Error(0)
+}
+
+// TestClearUnconfirmedWalletTxnsSuccess verifies that unconfirmed tx cleanup
+// deletes unmined txns and tolerates already-removed descendants when resetting
+// wallet tx history.
+func TestClearUnconfirmedWalletTxnsSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an unconfirmed parent and an already-removed descendant tx
+	// returned by ListTxns for UnconfirmedHeight.
+	parentHash := chainhash.Hash{0x01}
+	childHash := chainhash.Hash{0x02}
+
+	walletMock := &startupResetWalletMock{}
+	t.Cleanup(func() {
+		walletMock.AssertExpectations(t)
+	})
+
+	query := wallet.TxQuery{
+		StartHeight: btcwallet.UnconfirmedHeight,
+		EndHeight:   btcwallet.UnconfirmedHeight,
+	}
+	txns := []*wallet.TxDetail{
+		{
+			Hash: parentHash,
+		},
+		{
+			Hash: childHash,
+		},
+	}
+
+	walletMock.On(
+		"ListTxns", testifymock.Anything, query,
+	).Return(txns, nil).Once()
+	walletMock.On(
+		"DeleteUnconfirmedTx", testifymock.Anything, parentHash,
+	).Return(nil).Once()
+	walletMock.On(
+		"DeleteUnconfirmedTx", testifymock.Anything, childHash,
+	).Return(wallet.ErrTxNotFound).Once()
+
+	quit := make(chan struct{})
+
+	// Clear unconfirmed txns before the startup birthday rewind.
+	interrupted, err := clearUnconfirmedWalletTxns(
+		t.Context(), walletMock, quit,
+	)
+
+	// Assert cleanup finishes without error or shutdown interruption.
+	require.NoError(t, err)
+	require.False(t, interrupted)
+}
+
+// TestClearUnconfirmedWalletTxnsError verifies that clearUnconfirmedWalletTxns
+// propagates unexpected deletion errors without silently ignoring them.
+func TestClearUnconfirmedWalletTxnsError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an unconfirmed tx whose deletion fails with a store error.
+	txHash := chainhash.Hash{0x04}
+	deleteErr := errors.New("store write failed")
+
+	walletMock := &startupResetWalletMock{}
+	t.Cleanup(func() {
+		walletMock.AssertExpectations(t)
+	})
+
+	query := wallet.TxQuery{
+		StartHeight: btcwallet.UnconfirmedHeight,
+		EndHeight:   btcwallet.UnconfirmedHeight,
+	}
+	walletMock.On(
+		"ListTxns", testifymock.Anything, query,
+	).Return([]*wallet.TxDetail{{Hash: txHash}}, nil).Once()
+	walletMock.On(
+		"DeleteUnconfirmedTx", testifymock.Anything, txHash,
+	).Return(deleteErr).Once()
+
+	quit := make(chan struct{})
+
+	// Attempt to clear unconfirmed txns when deletion fails.
+	interrupted, err := clearUnconfirmedWalletTxns(
+		t.Context(), walletMock, quit,
+	)
+
+	// Assert the unexpected deletion error is returned.
+	require.ErrorIs(t, err, deleteErr)
+	require.False(t, interrupted)
 }

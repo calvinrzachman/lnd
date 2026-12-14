@@ -8,10 +8,4 @@ package sqldb
 // NOTE: This holds migrations whose schema is still in development. Only the
 // SQL test builds apply them. A migration moves to the main line (see
 // migrations.go) with the next free versions when its schema is final.
-var migrationAdditions = []MigrationConfig{
-	{
-		Name:          "000016_offers",
-		Version:       19,
-		SchemaVersion: 16,
-	},
-}
+var migrationAdditions []MigrationConfig

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/big"
 	"net"
@@ -529,6 +530,20 @@ func (c *client) nextSessionQueue() (*sessionQueue, error) {
 			continue
 		}
 
+		// Skip any session whose tower is no longer a candidate. The
+		// negotiator selects a tower before it locks the tower's
+		// address, so a tower can be removed or deactivated while a
+		// session with it is still being negotiated. Tower removal and
+		// this method both run in the backupDispatcher, so the check
+		// cannot race with a removal.
+		if !c.candidateTowers.IsActive(sessionInfo.TowerID) {
+			c.log.Infof("Ignoring session %s of inactive tower %x",
+				id, sessionInfo.Tower.IdentityKey.
+					SerializeCompressed())
+
+			continue
+		}
+
 		candidateSession = sessionInfo
 		break
 	}
@@ -1005,7 +1020,9 @@ func (c *client) readMessage(peer wtserver.Peer) (wtwire.Message, error) {
 	// Parse the received message according to the watchtower wire
 	// specification.
 	msgReader := bytes.NewReader(rawMsg)
-	msg, err := wtwire.ReadMessage(msgReader, 0)
+	msg, err := wtwire.ReadMessage(
+		io.LimitReader(msgReader, int64(len(rawMsg))), 0,
+	)
 	if err != nil {
 		err = fmt.Errorf("unable to parse message: %w", err)
 		c.log.Errorf("Unable to read msg: %v", err)

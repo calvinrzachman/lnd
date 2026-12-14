@@ -18,6 +18,7 @@
     - [Database](#database)
     - [Code Health](#code-health)
     - [Tooling and Documentation](#tooling-and-documentation)
+    - [Experimental](#experimental)
 - [Contributors (Alphabetical Order)](#contributors-alphabetical-order)
 
 # Bug Fixes
@@ -66,18 +67,25 @@
   `NodeAnnouncement2` address decoders, where all decoded addresses aliased
   one scratch array and truncated records decoded without an error.
 
+* [Fixed a bug](https://github.com/lightningnetwork/lnd/pull/11268) where a
+  channel didn't persist the updates the peer had acknowledged but not yet
+  signed for until we first revoked a commitment of our own. If the
+  initiator's first update was a fee update and the connection dropped in
+  that window, the initiator restored without it, rejected the peer's valid
+  signature, and force closed the channel.
+
 # New Features
 
 ## Functional Enhancements
 
 * lnd now supports an [outbound remote
-  signer](https://github.com/lightningnetwork/lnd/pull/8754) (experimental).
+  signer](https://github.com/lightningnetwork/lnd/pull/8754).
   Instead of the watch-only node dialing the signer, the signer opens a single
   outbound connection to the watch-only node, so the signer needs no open
   inbound port. The watch-only node enables this with
-  `remotesigner.experimentalallowinboundconnection` and
-  `remotesigner.experimentalrpclisten`, and the signer with
-  `remotesigner.experimentalenable`. See
+  `remotesigner.allowinboundconnection` and
+  `remotesigner.rpclisten`, and the signer with
+  `watchonlynode.enable`. See
   [remote-signing.md](https://github.com/lightningnetwork/lnd/blob/master/docs/remote-signing.md)
   for setup.
 
@@ -148,10 +156,11 @@
 
 ## BOLT 12 (Offers)
 
-* [Initial BOLT 12 Offer codec](https://github.com/lightningnetwork/lnd/pull/10789):
-  add a new `bolt12/` package with the BOLT 12 `offer` TLV codec and full
-  reader/writer validation, plus a typed `lnwire.BlindedPath` introduction-node
-  codec shared by HTLC routing and onion messaging.
+* [Initial BOLT 12 Offer
+  codec](https://github.com/lightningnetwork/lnd/pull/10789): add a new
+  `bolt12/` package with the BOLT 12 `offer` TLV codec and full reader/writer
+  validation, plus a typed `lnwire.BlindedPath` introduction-node codec shared
+  by HTLC routing and onion messaging.
 
 * [BOLT 12 invoice request
   codec](https://github.com/lightningnetwork/lnd/pull/10832): add the
@@ -163,9 +172,7 @@
 * [BOLT 12 invoice
   codec](https://github.com/lightningnetwork/lnd/pull/10941): add the
   `invoice` TLV message to the `bolt12/` package with structural
-  reader/writer validation. Schnorr signature verification is not yet
-  performed; callers must verify the signature independently until the
-  Merkle and signing primitives land.
+  reader/writer validation.
 
 * [BOLT 12 invoice_error
   codec](https://github.com/lightningnetwork/lnd/pull/10958): add the
@@ -192,21 +199,17 @@
   `offers` package with a SQL-backed store for BOLT 12 offers. The store
   keeps the encoded offer, a disabled flag and the creation time. It finds
   an offer by its hash. `CreateOffer` validates the parameters, encodes the
-  offer and stores it. The `offers` table migration is a development
-  migration for now, so a normal build does not change the database
-  schema.
+  offer and stores it.
 
 * [BOLT 12 invoice request
-  handler](https://github.com/lightningnetwork/lnd/pull/11340): add the
-  experimental `protocol.bolt12-offers` flag, which needs a build with the `dev`
-  and `test_native_sql` tags and native SQL. Add a handler that answers an
-  invoice request for a stored offer with a signed invoice and notifies invoice
-  subscribers. The node does not route invoice requests to the handler yet.
+  handler](https://github.com/lightningnetwork/lnd/pull/11340): add a handler
+  that answers an invoice request for a stored offer with a signed invoice.
 
 ## Testing
 
-* [BOLT 12 spec test vectors](https://github.com/lightningnetwork/lnd/pull/11001):
-  add spec test vectors for offer decoding and format string parsing in
+* [BOLT 12 spec test
+  vectors](https://github.com/lightningnetwork/lnd/pull/11001): add spec test
+  vectors for offer decoding and format string parsing in
   `bolt12/test-vectors/`.
 
 * [BOLT 12 signature test
@@ -236,6 +239,8 @@
   the build context is a remote git repository because COPY layers are more
   smartly compared to cache.
 
+## Experimental
+
 # Contributors (Alphabetical Order)
 
 * Abdullahi Yunus
@@ -246,4 +251,5 @@
 * Jared Tobin
 * Vandit Singh
 * Viktor Torstensson
+* Olaoluwa Osuntokun
 * s1ns3nz0

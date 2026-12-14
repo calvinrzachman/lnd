@@ -175,6 +175,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testUpdateChannelPolicyFeeRateAccuracy,
 	},
 	{
+		Name:     "update channel policy partial",
+		TestFunc: testUpdateChannelPolicyPartial,
+	},
+	{
 		Name:     "unannounced channels",
 		TestFunc: testUnannouncedChannels,
 	},
@@ -327,8 +331,8 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testFundPsbtCustomLock,
 	},
 	{
-		Name:     "fund psbt confirmation lease",
-		TestFunc: testFundPsbtConfirmationLease,
+		Name:     "fund psbt no expiry lease",
+		TestFunc: testFundPsbtNoExpiryLease,
 	},
 	{
 		Name:     "resolution handoff",
@@ -442,6 +446,14 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "send multi path payment",
 		TestFunc: testSendMultiPathPayment,
+	},
+	{
+		Name:     "MPP released sibling restart",
+		TestFunc: testMPPReleasedSiblingRestart,
+	},
+	{
+		Name:     "invoice pending settle compat",
+		TestFunc: testInvoicePendingSettleCompat,
 	},
 	{
 		Name:     "sendpayment amp invoice",
@@ -602,6 +614,38 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "onion message forwarding",
 		TestFunc: testOnionMessageForwarding,
+	},
+	{
+		Name:     "bolt12 create offer",
+		TestFunc: testCreateOffer,
+	},
+	{
+		Name:     "bolt12 invoice request",
+		TestFunc: testBolt12InvoiceRequest,
+	},
+	{
+		Name:     "bolt12 receive and settle",
+		TestFunc: testBolt12ReceiveSettle,
+	},
+	{
+		Name:     "bolt12 receive over multi-hop paths",
+		TestFunc: testBolt12ReceiveMultiHop,
+	},
+	{
+		Name:     "bolt12 receive with a blinded offer",
+		TestFunc: testBolt12ReceiveBlindedOffer,
+	},
+	{
+		Name:     "bolt12 offer management",
+		TestFunc: testBolt12OfferManagement,
+	},
+	{
+		Name:     "bolt12 multi-part settle",
+		TestFunc: testBolt12MultiPartSettle,
+	},
+	{
+		Name:     "bolt12 cancel held set",
+		TestFunc: testBolt12CancelHeldSet,
 	},
 	{
 		Name:     "sign verify message with addr",

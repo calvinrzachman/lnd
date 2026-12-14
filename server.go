@@ -30,6 +30,8 @@ import (
 	"github.com/lightningnetwork/lnd/actor"
 	"github.com/lightningnetwork/lnd/aliasmgr"
 	"github.com/lightningnetwork/lnd/autopilot"
+	"github.com/lightningnetwork/lnd/bolt12"
+	"github.com/lightningnetwork/lnd/bolt12handler"
 	"github.com/lightningnetwork/lnd/brontide"
 	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/chainio"
@@ -60,6 +62,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnencrypt"
 	"github.com/lightningnetwork/lnd/lnpeer"
 	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/lightningnetwork/lnd/lnwallet"
@@ -70,6 +73,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/nat"
 	"github.com/lightningnetwork/lnd/netann"
+	"github.com/lightningnetwork/lnd/offers"
 	"github.com/lightningnetwork/lnd/onionmessage"
 	paymentsdb "github.com/lightningnetwork/lnd/payments/db"
 	"github.com/lightningnetwork/lnd/peer"
@@ -78,6 +82,7 @@ import (
 	"github.com/lightningnetwork/lnd/queue"
 	"github.com/lightningnetwork/lnd/reputation"
 	"github.com/lightningnetwork/lnd/routing"
+	"github.com/lightningnetwork/lnd/routing/blindedpath"
 	"github.com/lightningnetwork/lnd/routing/localchans"
 	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/signal"
@@ -118,6 +123,11 @@ const (
 	// multiAddrConnectionStagger is the number of seconds to wait between
 	// attempting to a peer with each of its advertised addresses.
 	multiAddrConnectionStagger = 10 * time.Second
+
+	// walletBlockSyncTimeout bounds how long blockbeat waits for the
+	// managed wallet to commit an arriving block before allowing downstream
+	// consumers such as the sweeper to run.
+	walletBlockSyncTimeout = 10 * time.Second
 )
 
 var (
@@ -382,6 +392,10 @@ type server struct {
 
 	controlTower routing.ControlTower
 
+	// bolt12PathIDKey computes the path ids of the blinded paths that this
+	// node makes to itself.
+	bolt12PathIDKey bolt12handler.PathIDKey
+
 	authGossiper *discovery.AuthenticatedGossiper
 
 	localChanMgr *localchans.Manager
@@ -467,6 +481,16 @@ type server struct {
 	// limiting is disabled (e.g. when onion messaging itself is
 	// turned off).
 	onionLimiter onionmessage.IngressLimiter
+
+	// bolt12Handler handles incoming BOLT 12 invoice requests and
+	// generates signed invoices in response.
+	bolt12Handler *bolt12handler.Handler
+
+	// bolt12Replier sends invoice replies via onion messages.
+	bolt12Replier *bolt12handler.ServerOnionReplier
+
+	// offerStore persists and queries BOLT 12 offers.
+	offerStore offers.Store
 
 	// txPublisher is a publisher with fee-bumping capability.
 	txPublisher *sweep.TxPublisher
@@ -670,6 +694,70 @@ func noiseDial(idKey keychain.SingleKeyECDH,
 	}
 }
 
+// subscribeFinalInvoiceHtlcs converts final switch events into invoice
+// outcomes. Cancellation joins the forwarder so registry shutdown cannot
+// leave a sender blocked on the invoice consumer.
+func (s *server) subscribeFinalInvoiceHtlcs() (
+	<-chan invoices.FinalHtlcOutcome, func(), error) {
+
+	client, err := s.htlcNotifier.SubscribeHtlcEvents()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	outcomes := make(chan invoices.FinalHtlcOutcome)
+	quit := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(outcomes)
+
+		for {
+			var update interface{}
+			select {
+			case u, ok := <-client.Updates():
+				if !ok {
+					return
+				}
+				update = u
+
+			case <-quit:
+				return
+			}
+
+			event, ok := update.(*htlcswitch.FinalHtlcEvent)
+			if !ok {
+				continue
+			}
+
+			outcome := invoices.FinalHtlcOutcome{
+				Key:      event.CircuitKey,
+				Settled:  event.Settled,
+				Offchain: event.Offchain,
+			}
+
+			select {
+			case outcomes <- outcome:
+			case <-quit:
+				return
+			}
+		}
+	}()
+
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			close(quit)
+			client.Cancel()
+			wg.Wait()
+		})
+	}
+
+	return outcomes, cancel, nil
+}
+
 // newServer creates a new instance of the server which is to listen using the
 // passed listener address.
 //
@@ -740,17 +828,10 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 	// If taproot channels are enabled, we also enable the RBF cooperative
 	// close protocol, as it is required for taproot channel
-	// interoperability.
-	//
-	// Exception: when taproot-overlay channels are enabled we do NOT
-	// auto-enable RBF, because the RBF coop close state machine does not
-	// yet thread through the AuxCloser hook that overlay channels rely on
-	// to build the aux-aware close transaction. Forcing RBF on for a
-	// node that holds overlay channels would silently break their coop
-	// closes.
-	if cfg.ProtocolOptions.TaprootChans &&
-		!cfg.ProtocolOptions.TaprootOverlayChans {
-
+	// interoperability. Taproot overlay channels only use the RBF flow
+	// if the aux closer supports it for the channel, so this is safe to
+	// enable for them as well.
+	if cfg.ProtocolOptions.TaprootChans {
 		cfg.ProtocolOptions.RbfCoopClose = true
 	}
 
@@ -863,6 +944,8 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 		onionMessageServer: subscribe.NewServer(),
 
+		offerStore: dbs.OfferDB,
+
 		actorSystem: actor.NewActorSystem(),
 
 		tlsManager: tlsManager,
@@ -883,11 +966,59 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		clock.NewDefaultClock(), cfg.Invoices.HoldExpiryDelta,
 		uint32(currentHeight), currentHash, cc.ChainNotifier,
 	)
+
+	s.htlcNotifier = htlcswitch.NewHtlcNotifier(time.Now)
+
+	// The registry learns from the final htlc outcomes when an invoice it
+	// released the preimage for is irrevocably settled.
+	registryConfig.FinalHtlcSource = invoices.NewFinalHtlcSource(
+		chanStateDB, s.subscribeFinalInvoiceHtlcs,
+	)
+
 	s.invoices = invoices.NewRegistry(
 		dbs.InvoiceDB, expiryWatcher, &registryConfig,
 	)
 
-	s.htlcNotifier = htlcswitch.NewHtlcNotifier(time.Now)
+	// BOLT 12 needs native SQL, so set it up only with the offer store.
+	if s.offerStore != nil {
+		signer := bolt12handler.NewKeyRingSigner(
+			cc.KeyRing, nodeKeyDesc.KeyLocator,
+			nodeKeyECDH.PubKey(),
+		)
+		s.bolt12Replier = bolt12handler.NewServerOnionReplier(
+			s, s.findReplyRoute,
+		)
+
+		s.bolt12PathIDKey, err = bolt12handler.DerivePathIDKey(
+			nodeKeyECDH,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		// Use the final CLTV delta of BOLT 11 invoices.
+		s.bolt12Handler, err = bolt12handler.NewHandler(
+			s.offerStore, s.bolt12Replier, signer,
+			s.bolt12PathIDKey,
+			s,
+			clock.NewDefaultClock(),
+			*s.cfg.ActiveNetParams.GenesisHash,
+			uint16(cfg.Bitcoin.TimeLockDelta),
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		// The registry rebuilds a BOLT 12 invoice from the invoice
+		// envelope of each HTLC.
+		registryConfig.Bolt12Reconstructor =
+			bolt12handler.NewReconstructor(
+				s.bolt12PathIDKey, s.offerStore,
+				*s.cfg.ActiveNetParams.GenesisHash,
+				uint16(cfg.Bitcoin.TimeLockDelta),
+				registryConfig.Clock,
+			)
+	}
 
 	thresholdSats := btcutil.Amount(cfg.MaxFeeExposure)
 	thresholdMSats := lnwire.NewMSatFromSatoshis(thresholdSats)
@@ -1010,7 +1141,17 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		IsChannelActive:          s.htlcSwitch.HasActiveLink,
 		ApplyChannelUpdate:       s.applyChannelUpdate,
 		DB:                       s.chanStateDB,
-		Graph:                    dbs.GraphDB,
+
+		// The manager signs v1 channel updates from the stored
+		// policies, so it reads the v1 graph.
+		//
+		// TODO(gossip-v2): once lnd can build and sign v2 channel
+		// updates, enable and disable a channel on every version it is
+		// announced on, rather than on the preferred version only.
+		// Otherwise nodes on the other version keep seeing the old
+		// status. This means toggling DisableFlags for v2 instead of
+		// ChannelFlags.
+		Graph: v1Graph,
 	}
 
 	chanStatusMgr, err := netann.NewChanStatusManager(chanStatusMgrCfg)
@@ -1187,6 +1328,11 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		AssumeChannelValid:  cfg.Routing.AssumeChannelValid,
 		StrictZombiePruning: strictPruning,
 		IsAlias:             aliasmgr.IsAlias,
+		IsClosedChannel: func(chanPoint wire.OutPoint,
+			scid lnwire.ShortChannelID) (bool, error) {
+
+			return isClosedChannel(chanStateDB, chanPoint, scid)
+		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("can't create graph builder: %w", err)
@@ -1591,7 +1737,15 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 	deleteAliasEdge := func(scid lnwire.ShortChannelID) (
 		*models.ChannelEdgePolicy, error) {
 
-		info, e1, e2, err := s.graphDB.FetchChannelEdgesByID(
+		// The funding manager re-adds the channel with the returned
+		// policy and announces it with a v1 channel update, so the
+		// lookup and the deletion both stay on v1.
+		//
+		// TODO(gossip-v2): once the funding manager can announce
+		// channels on v2, delete the alias edge on every version it
+		// was added with, and re-add each version with that version's
+		// policy, instead of using the preferred version.
+		info, e1, e2, err := s.v1Graph.FetchChannelEdgesByID(
 			context.TODO(), scid.ToUint64(),
 		)
 		if errors.Is(err, graphdb.ErrEdgeNotFound) {
@@ -1615,7 +1769,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			ourPolicy = e2
 		}
 
-		if ourPolicy == nil {
+		if info == nil || ourPolicy == nil {
 			// Something is wrong, so return an error.
 			return nil, fmt.Errorf("we don't have an edge")
 		}
@@ -1623,6 +1777,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		err = s.v1Graph.DeleteChannelEdges(
 			context.TODO(), false, false, scid.ToUint64(),
 		)
+
 		return ourPolicy, err
 	}
 
@@ -1640,6 +1795,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			ProcessChannelReadyWait: cfg.Dev.ChannelReadyWait(),
 			MaxWaitNumBlocksFundingConf: cfg.Dev.
 				GetMaxWaitNumBlocksFundingConf(),
+			AllowStaticRemoteKey: cfg.Dev.GetAllowStaticRemoteKey(),
 		}
 
 		reservationTimeout = cfg.Dev.GetReservationTimeout()
@@ -1759,9 +1915,11 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 			// the chain arb so it can react to on-chain events.
 			return s.chainArb.WatchNewChannel(channel)
 		},
-		ReportShortChanID: func(chanPoint wire.OutPoint) error {
+		ReportShortChanID: func(chanPoint wire.OutPoint,
+			realScid lnwire.ShortChannelID) error {
+
 			cid := lnwire.NewChanIDFromOutPoint(chanPoint)
-			return s.htlcSwitch.UpdateShortChanID(cid)
+			return s.htlcSwitch.UpdateShortChanID(cid, realScid)
 		},
 		RequiredRemoteChanReserve: func(chanAmt,
 			dustLimit btcutil.Amount) btcutil.Amount {
@@ -1910,6 +2068,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 				channel, commitHeight, 0, nil,
 				implCfg.AuxLeafStore,
 				implCfg.AuxContractResolver,
+				implCfg.AuxSigner,
 			)
 			if err != nil {
 				return nil, 0, err
@@ -2081,6 +2240,47 @@ func (s *server) UpdateRoutingConfig(cfg *routing.MissionControlConfig) {
 	routerCfg.MaxMcHistory = cfg.MaxMcHistory
 }
 
+// walletBlockSyncConsumer orders blockbeat delivery so the UTXO sweeper runs
+// after the managed wallet has committed the arriving block's confirmed txns.
+//
+// TODO(yy): remove this temporary consumer once the unified wallet
+// chain-notifier reader lands (btcwallet-sql-roadmap task 496).
+type walletBlockSyncConsumer struct {
+	// wallet blocks until the wallet's local tip reaches the beat height.
+	wallet lnwallet.WalletController
+
+	// timeout bounds how long blockbeat waits for wallet catch-up before
+	// letting downstream consumers proceed.
+	timeout time.Duration
+
+	// quit aborts any in-flight wait immediately when the server stops.
+	quit <-chan struct{}
+}
+
+// Name returns a human-readable identifier for this blockbeat consumer.
+func (w *walletBlockSyncConsumer) Name() string {
+	return "WalletBlockSync"
+}
+
+// ProcessBlock waits for the wallet to commit beat's block before allowing
+// subsequent consumers in the queue to proceed. Timeouts or lookup failures
+// are logged instead of returned so downstream sweep and publication continue.
+func (w *walletBlockSyncConsumer) ProcessBlock(beat chainio.Blockbeat) error {
+	quitCtx, cancelQuit := lnutils.ContextFromQuit(w.quit)
+	defer cancelQuit()
+
+	ctx, cancel := context.WithTimeout(quitCtx, w.timeout)
+	defer cancel()
+
+	err := w.wallet.WaitForBlock(ctx, beat.Height(), beat.Hash())
+	if err != nil && quitCtx.Err() == nil {
+		srvrLog.Warnf("Wallet did not commit block %d (%v) within "+
+			"%v: %v", beat.Height(), beat.Hash(), w.timeout, err)
+	}
+
+	return nil
+}
+
 // registerBlockConsumers registers the subsystems that consume block events.
 // By calling `RegisterQueue`, a list of subsystems are registered in the
 // blockbeat for block notifications. When a new block arrives, the subsystems
@@ -2091,9 +2291,15 @@ func (s *server) UpdateRoutingConfig(cfg *routing.MissionControlConfig) {
 // a new `RegisterQueue` call.
 func (s *server) registerBlockConsumers() {
 	// In this queue, when a new block arrives, it will be received and
-	// processed in this order: chainArb -> sweeper -> txPublisher.
+	// processed in this order: chainArb -> walletBlockSync -> sweeper ->
+	// txPublisher.
 	consumers := []chainio.Consumer{
 		s.chainArb,
+		&walletBlockSyncConsumer{
+			wallet:  s.cc.Wallet,
+			timeout: walletBlockSyncTimeout,
+			quit:    s.quit,
+		},
 		s.sweeper,
 		s.txPublisher,
 	}
@@ -2417,6 +2623,32 @@ func (s *server) Start(ctx context.Context) error {
 			return
 		}
 
+		if s.bolt12Handler != nil {
+			cleanup = cleanup.add(func() error {
+				s.bolt12Handler.Stop()
+
+				return nil
+			})
+			resolver := bolt12handler.NewGraphIntroResolver(
+				s.graphDB,
+			)
+			ourPub := s.identityECDH.PubKey()
+			peeler := onionmessage.NewHopPeeler(
+				s.sphinxOnionMsg,
+				onionmessage.NewGraphNodeResolver(
+					s.graphDB, ourPub,
+				),
+				ourPub,
+			)
+			err := s.bolt12Handler.Start(
+				ctx, s, resolver, peeler,
+			)
+			if err != nil {
+				startErr = err
+				return
+			}
+		}
+
 		if s.hostAnn != nil {
 			cleanup = cleanup.add(s.hostAnn.Stop)
 			if err := s.hostAnn.Start(); err != nil {
@@ -2633,8 +2865,13 @@ func (s *server) Start(ctx context.Context) error {
 			resolver := onionmessage.NewGraphNodeResolver(
 				s.graphDB, s.identityECDH.PubKey(),
 			)
+			var ownPubKey [33]byte
+			copy(
+				ownPubKey[:],
+				s.identityECDH.PubKey().SerializeCompressed(),
+			)
 			s.onionActorFactory = onionmessage.NewOnionActorFactory(
-				s.sphinxOnionMsg, resolver, s,
+				ownPubKey, s.sphinxOnionMsg, resolver, s,
 				s.onionMessageServer,
 			)
 
@@ -2650,7 +2887,10 @@ func (s *server) Start(ctx context.Context) error {
 			// decimal kilobits per second and bursts in bytes
 			// so operators can reason about onion message
 			// ingress in terms of bandwidth rather than raw
-			// message counts.
+			// message counts. The IngressLimiter also accepts a
+			// third freebie bucket that admits peers with no
+			// fully-open channel through a shared byte budget
+			// when enabled.
 			onionPeerLim := onionmessage.NewPeerRateLimiter(
 				s.cfg.ProtocolOptions.OnionMsgPeerKbps,
 				s.cfg.ProtocolOptions.OnionMsgPeerBurstBytes,
@@ -2659,8 +2899,26 @@ func (s *server) Start(ctx context.Context) error {
 				s.cfg.ProtocolOptions.OnionMsgGlobalKbps,
 				s.cfg.ProtocolOptions.OnionMsgGlobalBurstBytes,
 			)
+			// The freebie bucket is structurally identical to
+			// the global limiter — a single shared counting
+			// limiter over bytes — and is built the same way
+			// when enabled. When either freebie config field is
+			// zero, pass nil so the freebie lane stays closed
+			// and no-channel peers remain strictly gated.
+			var onionFreebieLim onionmessage.RateLimiter
+			if s.cfg.ProtocolOptions.OnionMsgFreebieKbps > 0 &&
+				s.cfg.ProtocolOptions.
+					OnionMsgFreebieBurstBytes > 0 {
+
+				onionFreebieLim = onionmessage.NewGlobalLimiter(
+					s.cfg.ProtocolOptions.
+						OnionMsgFreebieKbps,
+					s.cfg.ProtocolOptions.
+						OnionMsgFreebieBurstBytes,
+				)
+			}
 			s.onionLimiter = onionmessage.NewIngressLimiter(
-				onionPeerLim, onionGlobalLim,
+				onionPeerLim, onionGlobalLim, onionFreebieLim,
 			)
 		}
 
@@ -2754,39 +3012,9 @@ func (s *server) Start(ctx context.Context) error {
 
 		// If peers are specified as a config option, we'll add those
 		// peers first.
-		for _, peerAddrCfg := range s.cfg.AddPeers {
-			parsedPubkey, parsedHost, err := lncfg.ParseLNAddressPubkey(
-				peerAddrCfg,
-			)
-			if err != nil {
-				startErr = fmt.Errorf("unable to parse peer "+
-					"pubkey from config: %v", err)
-				return
-			}
-			addr, err := parseAddr(parsedHost, s.cfg.net)
-			if err != nil {
-				startErr = fmt.Errorf("unable to parse peer "+
-					"address provided as a config option: "+
-					"%v", err)
-				return
-			}
-
-			peerAddr := &lnwire.NetAddress{
-				IdentityKey: parsedPubkey,
-				Address:     addr,
-				ChainNet:    s.cfg.ActiveNetParams.Net,
-			}
-
-			err = s.ConnectToPeer(
-				peerAddr, true,
-				s.cfg.ConnectionTimeout,
-			)
-			if err != nil {
-				startErr = fmt.Errorf("unable to connect to "+
-					"peer address provided as a config "+
-					"option: %v", err)
-				return
-			}
+		if err := s.connectToConfigPeers(); err != nil {
+			startErr = err
+			return
 		}
 
 		// Subscribe to NodeAnnouncements that advertise new addresses
@@ -2944,8 +3172,13 @@ func (s *server) Stop() error {
 		if err := s.sphinxPayment.Stop(); err != nil {
 			srvrLog.Warnf("failed to stop sphinx: %v", err)
 		}
+		// Stop the invoice registry first. A running invoice request
+		// can wait in the registry until the registry stops.
 		if err := s.invoices.Stop(); err != nil {
 			srvrLog.Warnf("failed to stop invoices: %v", err)
+		}
+		if s.bolt12Handler != nil {
+			s.bolt12Handler.Stop()
 		}
 		if err := s.interceptableSwitch.Stop(); err != nil {
 			srvrLog.Warnf("failed to stop interceptable "+
@@ -4025,19 +4258,39 @@ func (s *server) prunePersistentPeerConnection(compressedPubKey [33]byte) {
 	pubKeyStr := string(compressedPubKey[:])
 
 	s.mu.Lock()
-	if perm, ok := s.persistentPeers[pubKeyStr]; ok && !perm {
-		delete(s.persistentPeers, pubKeyStr)
-		delete(s.persistentPeersBackoff, pubKeyStr)
-		delete(s.persistentPeerAddrs, pubKeyStr)
-		s.cancelConnReqs(pubKeyStr, nil)
-		s.mu.Unlock()
+	defer s.mu.Unlock()
 
-		srvrLog.Infof("Pruned peer %x from persistent connections, "+
-			"peer has no open channels", compressedPubKey)
+	permanent, tracked := s.persistentPeers[pubKeyStr]
+	if !tracked || permanent {
+		return
+	}
+
+	// A pending channel is persisted before WatchNewChannel registers it
+	// under s.mu. Keep the database check and prune under the same lock
+	// so either the check sees the channel or its registration follows
+	// the prune.
+	pubKey, err := btcec.ParsePubKey(compressedPubKey[:])
+	if err != nil {
+		srvrLog.Errorf("Unable to parse persistent peer key: %v", err)
 
 		return
 	}
-	s.mu.Unlock()
+
+	channels, err := s.chanStateDB.FetchOpenChannels(pubKey)
+	if err != nil {
+		srvrLog.Errorf("Unable to fetch channels for peer %x: %v",
+			compressedPubKey, err)
+
+		return
+	}
+	if len(channels) != 0 {
+		return
+	}
+
+	s.bannedPersistentPeerConnection(pubKeyStr)
+
+	srvrLog.Infof("Pruned peer %x from persistent connections, "+
+		"peer has no open channels", compressedPubKey)
 }
 
 // bannedPersistentPeerConnection does not actually "ban" a persistent peer. It
@@ -4299,7 +4552,16 @@ func (s *server) InboundPeerConnected(conn net.Conn) {
 		return
 	}
 
-	nodePub := conn.(*brontide.Conn).RemotePub()
+	brontideConn, ok := conn.(*brontide.Conn)
+	if !ok {
+		srvrLog.Errorf("Expected brontide connection, got %T, "+
+			"closing connection", conn)
+		conn.Close()
+
+		return
+	}
+
+	nodePub := brontideConn.RemotePub()
 	pubSer := nodePub.SerializeCompressed()
 	pubStr := string(pubSer)
 
@@ -4395,7 +4657,16 @@ func (s *server) OutboundPeerConnected(connReq *connmgr.ConnReq, conn net.Conn) 
 		return
 	}
 
-	nodePub := conn.(*brontide.Conn).RemotePub()
+	brontideConn, ok := conn.(*brontide.Conn)
+	if !ok {
+		srvrLog.Errorf("Expected brontide connection, got %T, "+
+			"closing connection", conn)
+		conn.Close()
+
+		return
+	}
+
+	nodePub := brontideConn.RemotePub()
 	pubSer := nodePub.SerializeCompressed()
 	pubStr := string(pubSer)
 
@@ -4581,6 +4852,93 @@ func (s *server) SubscribeOnionMessages() (*subscribe.Client, error) {
 	return s.onionMessageServer.Subscribe()
 }
 
+// offerChains returns the offer_chains of an offer for the chain with the
+// given genesis hash. BOLT 12 says to omit the field for Bitcoin mainnet,
+// which a reader assumes when the field is absent. Other chains need it, so
+// that a payer can check the chain.
+func offerChains(genesisHash chainhash.Hash) [][32]byte {
+	if genesisHash == *chaincfg.MainNetParams.GenesisHash {
+		return nil
+	}
+
+	return [][32]byte{genesisHash}
+}
+
+// CreateOffer creates a new BOLT 12 offer, persists it in the offer
+// store, and returns the encoded offer string and offer hash. The offer
+// reaches the node over blinded message paths in offer_paths, and pathCfg
+// overrides the routing.blinding defaults for them. If publicNodeID is set,
+// the offer names the node in offer_issuer_id instead. The caller checks
+// that the offer store is set.
+func (s *server) CreateOffer(ctx context.Context,
+	description string, amountMsat uint64,
+	absoluteExpiry uint64, quantityMax fn.Option[uint64],
+	publicNodeID bool,
+	pathCfg *lnrpc.BlindedPathConfig) (*offers.CreateOfferResult, error) {
+
+	identity := fn.NewLeft[*btcec.PublicKey, offers.PathsBuilder](
+		s.identityECDH.PubKey(),
+	)
+	if !publicNodeID {
+		restrictions, err := invoicesrpc.OfferPathRestrictions(
+			s.cfg.Routing.BlindedPaths, pathCfg,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		findRoutes := func() ([]*route.Route, error) {
+			source, err := s.v1Graph.SourceNode(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("get source node: %w",
+					err)
+			}
+
+			routes, err := s.chanRouter.FindBlindedMessagePaths(
+				source.PubKeyBytes, restrictions,
+			)
+			if err != nil {
+				return nil, fmt.Errorf("find message paths: %w",
+					err)
+			}
+
+			return routes, nil
+		}
+
+		// The path id of an offer path binds it to the offer, so the
+		// handler can tell a request on it from one on any other path.
+		build := func(offerHash [32]byte) ([]lnwire.BlindedPath,
+			error) {
+
+			pathID := s.bolt12PathIDKey.New(
+				bolt12handler.PathIDOffer, offerHash,
+			)
+
+			return blindedpath.BuildOfferPaths(
+				findRoutes, pathID[:], restrictions.NumHops,
+			)
+		}
+
+		identity = fn.NewRight[*btcec.PublicKey, offers.PathsBuilder](
+			build,
+		)
+	}
+
+	chains := offerChains(*s.cfg.ActiveNetParams.GenesisHash)
+
+	return offers.CreateOffer(
+		ctx, s.offerStore, clock.NewDefaultClock(),
+		offers.CreateOfferParams{
+			Identity:       identity,
+			Description:    description,
+			AmountMsat:     amountMsat,
+			AbsoluteExpiry: absoluteExpiry,
+			QuantityMax:    quantityMax,
+			Chains:         chains,
+		},
+	)
+}
+
 // notifyOpenChannelPeerEvent updates the access manager's maps and then calls
 // the channelNotifier's NotifyOpenChannelEvent.
 func (s *server) notifyOpenChannelPeerEvent(op wire.OutPoint,
@@ -4625,6 +4983,16 @@ func (s *server) notifyFundingTimeoutPeerEvent(op wire.OutPoint,
 			"channel[%v] pending close",
 			remotePub.SerializeCompressed(), op)
 	}
+	// Stop watching the timed-out channel and forget it, so the chain
+	// arbitrator no longer processes blocks for a channel that will never
+	// open and the peer is not kept as a persistent connection.
+	if err := s.chainArb.ResolveContract(op); err != nil {
+		srvrLog.Errorf("Unable to resolve timed-out channel "+
+			"%v: %v", op, err)
+	}
+	var remotePubKey [33]byte
+	copy(remotePubKey[:], remotePub.SerializeCompressed())
+	s.prunePersistentPeerConnection(remotePubKey)
 
 	if errors.Is(err, ErrNoMoreRestrictedAccessSlots) {
 		// If we encounter an error while attempting to disconnect the
@@ -4645,7 +5013,15 @@ func (s *server) notifyFundingTimeoutPeerEvent(op wire.OutPoint,
 func (s *server) peerConnected(conn net.Conn, connReq *connmgr.ConnReq,
 	inbound bool) {
 
-	brontideConn := conn.(*brontide.Conn)
+	brontideConn, ok := conn.(*brontide.Conn)
+	if !ok {
+		srvrLog.Errorf("Expected brontide connection, got %T, "+
+			"closing connection", conn)
+		conn.Close()
+
+		return
+	}
+
 	addr := conn.RemoteAddr()
 	pubKey := brontideConn.RemotePub()
 
@@ -4719,6 +5095,9 @@ func (s *server) peerConnected(conn net.Conn, connReq *connmgr.ConnReq,
 	// offered that would trigger channel closure. In case of outgoing
 	// htlcs, an extra block is added to prevent the channel from being
 	// closed when the htlc is outstanding and a new block comes in.
+	onionFreebieEnabled := s.cfg.ProtocolOptions.OnionMsgFreebieKbps > 0 &&
+		s.cfg.ProtocolOptions.OnionMsgFreebieBurstBytes > 0
+
 	pCfg := peer.Config{
 		Conn:                    brontideConn,
 		ConnReq:                 connReq,
@@ -4750,6 +5129,7 @@ func (s *server) peerConnected(conn net.Conn, connReq *connmgr.ConnReq,
 		SpawnOnionActor:         s.onionActorFactory,
 		OnionLimiter:            s.onionLimiter,
 		OnionRelayAll:           s.cfg.ProtocolOptions.OnionMsgRelayAll,
+		OnionFreebieEnabled:     onionFreebieEnabled,
 		OnionActorOpts: func(_ [33]byte) []actor.ActorOption[
 			*onionmessage.Request, *onionmessage.Response,
 		] {
@@ -5318,6 +5698,51 @@ func (s *server) removePeerUnsafe(ctx context.Context, p *peer.Brontide) {
 	}()
 }
 
+// connectToConfigPeers requests a persistent connection to every peer given
+// via the addpeer config option. A peer that is already connected is skipped,
+// since the listener is active at this point and the peer may have connected
+// to us before we got to it.
+func (s *server) connectToConfigPeers() error {
+	for _, peerAddrCfg := range s.cfg.AddPeers {
+		parsedPubkey, parsedHost, err := lncfg.ParseLNAddressPubkey(
+			peerAddrCfg,
+		)
+		if err != nil {
+			return fmt.Errorf("unable to parse peer pubkey from "+
+				"config: %w", err)
+		}
+		addr, err := parseAddr(parsedHost, s.cfg.net)
+		if err != nil {
+			return fmt.Errorf("unable to parse peer address "+
+				"provided as a config option: %w", err)
+		}
+
+		peerAddr := &lnwire.NetAddress{
+			IdentityKey: parsedPubkey,
+			Address:     addr,
+			ChainNet:    s.cfg.ActiveNetParams.Net,
+		}
+
+		err = s.ConnectToPeer(peerAddr, true, s.cfg.ConnectionTimeout)
+
+		// Being connected to the peer is the goal of the option, so
+		// an existing connection is not an error.
+		var alreadyConnected *errPeerAlreadyConnected
+		if errors.As(err, &alreadyConnected) {
+			srvrLog.Infof("Peer %v provided as a config option is "+
+				"already connected", peerAddr)
+
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("unable to connect to peer address "+
+				"provided as a config option: %w", err)
+		}
+	}
+
+	return nil
+}
+
 // ConnectToPeer requests that the server connect to a Lightning Network peer
 // at the specified address. This function will *block* until either a
 // connection is established, or the initial handshake process fails.
@@ -5765,6 +6190,39 @@ func (s *server) SendOnionMessage(ctx context.Context, peerPub [33]byte,
 	return peer.SendMessageLazy(true, msg)
 }
 
+// replyRouteTimeout bounds the search for a route to the introduction node of
+// a BOLT 12 reply path. The payer chooses that node, and a node without a
+// route from us makes the search walk the whole graph.
+const replyRouteTimeout = 5 * time.Second
+
+// findReplyRoute finds a route of onion message hops to the introduction node
+// of a BOLT 12 reply path. The first hop of the route is a connected peer.
+func (s *server) findReplyRoute(ctx context.Context,
+	introNode route.Vertex) ([]route.Vertex, error) {
+
+	ctx, cancel := context.WithTimeout(ctx, replyRouteTimeout)
+	defer cancel()
+
+	// A first hop that is not connected cannot take the message, so the
+	// search must not use it when another route exists.
+	selfNode := route.NewVertex(s.identityECDH.PubKey())
+	graph := onionmessage.NewConnectedFirstHopGraph(
+		s.v1Graph, selfNode, func(peerKey route.Vertex) bool {
+			_, err := s.FindPeerByPubStr(string(peerKey[:]))
+
+			return err == nil
+		},
+	)
+
+	// TODO: Refine the search with the disabled flag. The node X of a hop
+	// X -> Y sets the flag in its policy when Y is not connected, so X
+	// judges Y. Skipping disabled hops would avoid some offline relays
+	// beyond our first hop.
+	return onionmessage.FindPath(
+		ctx, graph, selfNode, introNode, sphinx.NumMaxHops,
+	)
+}
+
 // SendToPeer sends an onion message to the peer identified by the given
 // compressed public key. This implements the onionmessage.PeerMessageSender
 // interface and is used by the onion peer actor when forwarding messages.
@@ -5907,8 +6365,8 @@ func (s *server) getStartingBeat() (*chainio.Beat, error) {
 
 // ChanHasRbfCoopCloser returns true if the channel as identifier by the channel
 // point has an active RBF chan closer.
-func (s *server) ChanHasRbfCoopCloser(peerPub *btcec.PublicKey,
-	chanPoint wire.OutPoint) bool {
+func (s *server) ChanHasRbfCoopCloser(ctx context.Context,
+	peerPub *btcec.PublicKey, chanPoint wire.OutPoint) bool {
 
 	pubBytes := peerPub.SerializeCompressed()
 
@@ -5916,6 +6374,22 @@ func (s *server) ChanHasRbfCoopCloser(peerPub *btcec.PublicKey,
 	targetPeer, ok := s.peersByPub[string(pubBytes)]
 	s.mu.RUnlock()
 	if !ok {
+		return false
+	}
+
+	// A peer is added to peersByPub before it has finished starting, and
+	// only creates its RBF closers (and adds its links to the switch) while
+	// starting. So we wait for the peer to become active, as otherwise a
+	// close request that directly follows a reconnect is rejected as if the
+	// peer were offline. A peer that fails to start is disconnected, which
+	// closes its quit signal.
+	select {
+	case <-targetPeer.ActiveSignal():
+	case <-targetPeer.QuitSignal():
+		return false
+	case <-ctx.Done():
+		return false
+	case <-s.quit:
 		return false
 	}
 
@@ -5934,6 +6408,35 @@ func calculateNodeAnnouncementTimestamp(persistedTime,
 	}
 
 	return currentTime
+}
+
+// resolveSelfNodeAlias applies the configured alias or reuses a valid stored
+// alias. An alias which predates the writer rules falls back to the node key.
+func resolveSelfNodeAlias(configured, stored string, nodePub route.Vertex) (
+	lnwire.NodeAlias, error) {
+
+	if configured != "" {
+		alias, err := lnwire.NewNodeAlias(configured)
+		if err != nil {
+			return alias, fmt.Errorf(
+				"invalid configured alias: %w", err,
+			)
+		}
+
+		return alias, nil
+	}
+
+	if stored != "" {
+		alias, err := lnwire.NewNodeAlias(stored)
+		if err == nil {
+			return alias, nil
+		}
+
+		srvrLog.Warnf("Replacing an invalid persisted node alias with "+
+			"the default alias: %v", err)
+	}
+
+	return lnwire.NewNodeAlias(hex.EncodeToString(nodePub[:10]))
 }
 
 // setSelfNode configures and sets the server's self node. It sets the node
@@ -5993,7 +6496,7 @@ func (s *server) setSelfNode(ctx context.Context, nodePub route.Vertex,
 	}
 
 	var (
-		alias          = s.cfg.Alias
+		storedAlias    string
 		nodeLastUpdate = time.Now()
 	)
 
@@ -6018,11 +6521,7 @@ func (s *server) setSelfNode(ctx context.Context, nodePub route.Vertex,
 
 		// If an alias is not specified in the config, we'll use the
 		// source node's alias.
-		if alias == "" {
-			srcNode.Alias.WhenSome(func(s string) {
-				alias = s
-			})
-		}
+		storedAlias = srcNode.Alias.UnwrapOr("")
 
 		// If the `externalip` is not specified in the config, it means
 		// `addrs` will be empty, we'll use the source node's addresses.
@@ -6033,12 +6532,7 @@ func (s *server) setSelfNode(ctx context.Context, nodePub route.Vertex,
 		}
 
 	case errors.Is(err, graphdb.ErrSourceNodeNotSet):
-		// If an alias is not specified in the config, we'll use the
-		// default, which is the first 10 bytes of the serialized
-		// pubkey.
-		if alias == "" {
-			alias = hex.EncodeToString(nodePub[:10])
-		}
+		// A fresh graph has no persisted alias.
 
 	// If the above cases are not matched, then we have an unhandled non
 	// nil error.
@@ -6046,7 +6540,9 @@ func (s *server) setSelfNode(ctx context.Context, nodePub route.Vertex,
 		return fmt.Errorf("unable to fetch source node: %w", err)
 	}
 
-	nodeAlias, err := lnwire.NewNodeAlias(alias)
+	nodeAlias, err := resolveSelfNodeAlias(
+		s.cfg.Alias, storedAlias, nodePub,
+	)
 	if err != nil {
 		return err
 	}
@@ -6098,4 +6594,210 @@ func (s *server) setSelfNode(ctx context.Context, nodePub route.Vertex,
 	s.currentNodeAnn = nodeAnn
 
 	return nil
+}
+
+// closedChannelSource is the part of the channel state database that's needed
+// to tell whether one of our channels has closed.
+type closedChannelSource interface {
+	// FetchClosedChannel returns the close summary of the channel with the
+	// given funding outpoint.
+	FetchClosedChannel(chanID *wire.OutPoint) (
+		*channeldb.ChannelCloseSummary, error)
+
+	// FetchClosedChannels returns all close summaries, or only the pending
+	// ones if pendingOnly is set.
+	FetchClosedChannels(pendingOnly bool) (
+		[]*channeldb.ChannelCloseSummary, error)
+}
+
+// isClosedChannel returns whether we have a close summary for one of our
+// channels. The channel is looked up by its funding outpoint, unless that's the
+// zero outpoint, as it is for an edge we only know from gossip. Then we fall
+// back to matching its short channel ID against our close summaries. That's a
+// scan, but it's only for such edges, once per prune.
+func isClosedChannel(db closedChannelSource, chanPoint wire.OutPoint,
+	scid lnwire.ShortChannelID) (bool, error) {
+
+	if chanPoint == (wire.OutPoint{}) {
+		return isClosedSCID(db, scid)
+	}
+
+	_, err := db.FetchClosedChannel(&chanPoint)
+	if errors.Is(err, channeldb.ErrClosedChannelNotFound) {
+		return false, nil
+	}
+
+	return err == nil, err
+}
+
+// isClosedSCID returns whether we have a close summary for the channel with the
+// given short channel ID. An all-zero ID never matches, as a channel whose
+// funding never confirmed can be archived without one.
+func isClosedSCID(db closedChannelSource,
+	scid lnwire.ShortChannelID) (bool, error) {
+
+	if scid.ToUint64() == 0 {
+		return false, nil
+	}
+
+	summaries, err := db.FetchClosedChannels(false)
+	if errors.Is(err, channeldb.ErrNoClosedChannels) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	for _, summary := range summaries {
+		if summary.ShortChanID == scid {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// bolt12PaymentPathLifetime is the number of blocks for which a BOLT 12
+// payment path stays valid. The path's max_cltv_expiry bounds the CLTV of the
+// payer's HTLC. A payer adds slack to the final CLTV that the receiver does
+// not see, so the lifetime must be much larger than the invoice expiry. The
+// value equals htlcswitch.DefaultMaxOutgoingCltvExpiry.
+const bolt12PaymentPathLifetime = 2016
+
+// A compile-time check that the server builds BOLT 12 payment paths.
+var _ bolt12handler.PaymentPathBuilder = (*server)(nil)
+
+// BuildPaymentPaths builds blinded payment paths for a BOLT 12 invoice with
+// the router's blinded path search. It runs only after Start, when the router
+// has started. The router search takes no context, so ctx ends only the
+// channel lookups that follow it.
+//
+// NOTE: This is part of the bolt12handler.PaymentPathBuilder interface.
+func (s *server) BuildPaymentPaths(ctx context.Context, amountMsat uint64,
+	pathID, invoiceEnvelope []byte) (*bolt12handler.PaymentPathResult,
+	error) {
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	blindCfg := s.cfg.Routing.BlindedPaths
+
+	// Use the routing.blinding options of BOLT 11 invoices. A node without
+	// a path gets the single-hop path of the invoice generator.
+	restrictions := &routing.BlindedPathRestrictions{
+		MinDistanceFromIntroNode: blindCfg.MinNumRealHops,
+		NumHops:                  blindCfg.NumHops,
+		MaxNumPaths:              blindCfg.MaxNumPaths,
+		NodeOmissionSet:          fn.NewSet[route.Vertex](),
+	}
+
+	selfNode := route.NewVertex(s.identityECDH.PubKey())
+	finalCLTVDelta := uint16(s.cfg.Bitcoin.TimeLockDelta)
+
+	paths, err := blindedpath.BuildBlindedPaymentPaths(
+		&blindedpath.BuildBlindedPathCfg{
+			FindRoutes: func(value lnwire.MilliSatoshi) (
+				[]*route.Route, error) {
+
+				// Any peer can start this search with an
+				// invoice request. The search takes no
+				// context, so Handler.Stop waits for a search
+				// in flight. No cache shares the paths between
+				// invoices. The request rate limit and the
+				// in-flight limit of the handler bound the
+				// cost.
+				return s.chanRouter.FindBlindedPaths(
+					selfNode, value,
+					s.defaultMC.GetProbability,
+					restrictions,
+				)
+			},
+			FetchChannelEdgesByID: func(chanID uint64) (
+				*models.ChannelEdgeInfo,
+				*models.ChannelEdgePolicy,
+				*models.ChannelEdgePolicy, error) {
+
+				return s.v1Graph.FetchChannelEdgesByID(
+					ctx, chanID,
+				)
+			},
+			BestHeight: s.cc.BestBlockTracker.BestHeight,
+			FetchOurOpenChannels: s.chanStateDB.
+				FetchAllOpenChannels,
+			AddPolicyBuffer: func(
+				p *blindedpath.BlindedHopPolicy) (
+				*blindedpath.BlindedHopPolicy, error) {
+
+				return blindedpath.AddPolicyBuffer(
+					p, blindCfg.PolicyIncreaseMultiplier,
+					blindCfg.PolicyDecreaseMultiplier,
+				)
+			},
+			PathID:          pathID,
+			InvoiceEnvelope: invoiceEnvelope,
+			ValueMsat:       lnwire.MilliSatoshi(amountMsat),
+
+			// With blinded paths, the receiver adds the block
+			// padding, see bolt12handler.InvoiceConfig.
+			MinFinalCLTVExpiryDelta: uint32(finalCLTVDelta) +
+				uint32(routing.BlockPadding),
+			BlocksUntilExpiry: bolt12PaymentPathLifetime,
+			MinNumHops:        restrictions.NumHops,
+
+			// The dummy-hop policy matches the one of BOLT 11
+			// AddInvoice. The router uses it only for a path
+			// without real hops, and then sets the max HTLC to
+			// the average capacity of our own channels.
+			DefaultDummyHopPolicy: &blindedpath.BlindedHopPolicy{
+				CLTVExpiryDelta: finalCLTVDelta,
+				FeeRate:         uint32(s.cfg.Bitcoin.FeeRate),
+				BaseFee:         s.cfg.Bitcoin.BaseFee,
+				MinHTLCMsat:     s.cfg.Bitcoin.MinHTLCIn,
+				MaxHTLCMsat:     0,
+			},
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	result := &bolt12handler.PaymentPathResult{
+		Paths:    make([]lnwire.BlindedPath, len(paths)),
+		PayInfos: make([]bolt12.BlindedPayInfo, len(paths)),
+	}
+
+	for i, p := range paths {
+		hops := make([]lnwire.BlindedHop, len(p.Hops))
+		for j, hop := range p.Hops {
+			hops[j] = lnwire.BlindedHop{
+				BlindedNodeID: hop.BlindedNodePub,
+				EncryptedData: hop.CipherText,
+			}
+		}
+
+		// The first hop carries the real key of the introduction
+		// node.
+		introNode, err := lnwire.NewPubkeyIntro(
+			p.Hops[0].BlindedNodePub,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		result.Paths[i] = lnwire.BlindedPath{
+			IntroductionNode: introNode,
+			BlindingPoint:    p.FirstEphemeralBlindingPoint,
+			Hops:             hops,
+		}
+		result.PayInfos[i] = bolt12.BlindedPayInfo{
+			FeeBaseMsat:               p.FeeBaseMsat,
+			FeeProportionalMillionths: p.FeeRate,
+			CltvExpiryDelta:           p.CltvExpiryDelta,
+			HtlcMinimumMsat:           p.HTLCMinMsat,
+			HtlcMaximumMsat:           p.HTLCMaxMsat,
+		}
+	}
+
+	return result, nil
 }

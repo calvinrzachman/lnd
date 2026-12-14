@@ -15,6 +15,11 @@ var (
 	// the route data.
 	ErrSCIDEmpty = errors.New("short channel ID empty")
 
+	// ErrTooManyDummyHops is returned when an onion message has more than
+	// MaxDummyHops hops to our own node in a row.
+	ErrTooManyDummyHops = errors.New("onion message has too many " +
+		"dummy hops")
+
 	// ErrSamePeerCycle is returned when a forwarding onion message
 	// would be sent back to the same peer it was received from.
 	ErrSamePeerCycle = errors.New("onion message cycle: next " +
@@ -30,4 +35,25 @@ var (
 
 	// ErrNodeNotFound is returned when the node is not found in the graph.
 	ErrNodeNotFound = errors.New("node not found in graph")
+
+	// ErrInvalidForwardPayload is returned when the payload of a
+	// forwarding onion message carries a record other than the encrypted
+	// recipient data.
+	ErrInvalidForwardPayload = errors.New("invalid forwarding onion " +
+		"message payload")
+
+	// ErrMissingEncryptedData is returned when the payload of a forwarding
+	// onion message has no encrypted recipient data.
+	ErrMissingEncryptedData = errors.New("missing encrypted recipient " +
+		"data")
+
+	// ErrForwardPathID is returned when the decrypted recipient data of a
+	// forwarding onion message contains a path ID, which only the final
+	// hop may receive.
+	ErrForwardPathID = errors.New("path ID in forwarding onion message")
+
+	// ErrPaymentPathMessage is returned for an onion message that ends on
+	// a blinded payment path of this node. Such a message is dropped.
+	ErrPaymentPathMessage = errors.New("onion message arrived on a " +
+		"payment path")
 )

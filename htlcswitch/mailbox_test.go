@@ -618,9 +618,9 @@ func TestMailBoxAddExpiry(t *testing.T) {
 	mockClock := &lnmock.MockClock{}
 	mockClock.On("Now").Return(time.Now())
 
-	// Mock TickAfter, which mounts the above `deadline` channel to the
+	// Mock TickAt, which mounts the above `deadline` channel to the
 	// returned value from `pktWithExpiry.deadline`.
-	mockClock.On("TickAfter", mock.Anything).Return(deadline)
+	mockClock.On("TickAt", mock.Anything).Return(deadline)
 
 	// Create a test mailbox context.
 	ctx := newMailboxContextWithClock(t, mockClock)
@@ -716,7 +716,7 @@ func testMailBoxDust(t *testing.T, chantype chanstate.ChannelType) {
 
 	localDustLimit := btcutil.Amount(400)
 	remoteDustLimit := btcutil.Amount(500)
-	isDust := dustHelper(chantype, localDustLimit, remoteDustLimit)
+	isDust := dustHelper(chantype, localDustLimit, remoteDustLimit, false)
 	ctx.mailbox.SetDustClosure(isDust)
 
 	// The first packet will be dust according to the remote dust limit,

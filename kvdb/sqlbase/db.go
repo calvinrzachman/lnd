@@ -25,6 +25,11 @@ const (
 	// transaction if it fails with an error that permits transaction
 	// repetition.
 	DefaultNumTxRetries = 50
+
+	// postgresDriverName is the name of the registered SQL driver that is
+	// used whenever the shared SQL backend is backed by Postgres. It is
+	// used to select behavior that only applies to Postgres.
+	postgresDriverName = "pgx"
 )
 
 // Config holds a set of configuration options of a sql database connection.
@@ -95,6 +100,13 @@ type db struct {
 // Enforce db implements the walletdb.DB interface.
 var _ walletdb.DB = (*db)(nil)
 
+// isPostgres returns true if the backend is backed by a Postgres database. The
+// shared SQL backend is also used for SQLite, so any Postgres specific behavior
+// needs to be gated on this.
+func (d *db) isPostgres() bool {
+	return d.cfg.DriverName == postgresDriverName
+}
+
 var (
 	// dbConns is a global set of database connections.
 	dbConns   *dbConnSet
@@ -152,6 +164,87 @@ func NewSqlBackend(ctx context.Context, cfg *Config) (*db, error) {
 		table:  table,
 		prefix: cfg.TableNamePrefix,
 	}, nil
+}
+
+// HasRootBucket reports whether the SQL KV table for cfg.TableNamePrefix
+// already exists and contains a top-level bucket with bucketKey. It performs
+// catalog and row lookups without executing schema-creation DDL so probing a
+// fresh database leaves no empty KV table behind. On PostgreSQL, table
+// existence is checked via pg_catalog.pg_tables so an existing table whose
+// SELECT privilege was revoked fails the row lookup with a permission error
+// rather than reporting the namespace absent.
+func HasRootBucket(ctx context.Context, cfg *Config,
+	bucketKey []byte) (bool, error) {
+
+	if cfg.TableNamePrefix == "" {
+		return false, errors.New("empty table name prefix")
+	}
+	if len(bucketKey) == 0 {
+		return false, nil
+	}
+
+	queryCtx := ctx
+	if cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		queryCtx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+		defer cancel()
+	}
+
+	dbConn, err := sql.Open(cfg.DriverName, cfg.Dsn)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		_ = dbConn.Close()
+	}()
+
+	table := fmt.Sprintf("%s_%s", cfg.TableNamePrefix, kvTableName)
+
+	// Check catalog metadata first so probing an uninitialized namespace
+	// returns false instead of failing on a missing table or creating DDL.
+	var tableExists bool
+	if cfg.Schema == "" {
+		err = dbConn.QueryRowContext(
+			queryCtx,
+			"SELECT EXISTS (SELECT 1 FROM sqlite_master "+
+				"WHERE type = 'table' AND name = $1)",
+			table,
+		).Scan(&tableExists)
+	} else {
+		// Query pg_catalog.pg_tables rather than
+		// information_schema.tables so an existing table remains
+		// visible even if SELECT privileges were revoked, allowing the
+		// subsequent row lookup to surface a permission error instead
+		// of falsely reporting the namespace absent.
+		err = dbConn.QueryRowContext(
+			queryCtx,
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables "+
+				"WHERE schemaname = $1 AND tablename = $2)",
+			cfg.Schema, table,
+		).Scan(&tableExists)
+	}
+	if err != nil || !tableExists {
+		return false, err
+	}
+
+	tableInSchema := table
+	if cfg.Schema != "" {
+		tableInSchema = fmt.Sprintf("%s.%s", cfg.Schema, table)
+	}
+
+	// Top-level buckets are stored with a NULL parent_id and a NULL value.
+	var bucketExists bool
+	err = dbConn.QueryRowContext(
+		queryCtx,
+		"SELECT EXISTS (SELECT 1 FROM "+tableInSchema+" WHERE "+
+			parentSelector(nil)+" AND key = $1 AND value IS NULL)",
+		bucketKey,
+	).Scan(&bucketExists)
+	if err != nil {
+		return false, err
+	}
+
+	return bucketExists, nil
 }
 
 // getTimeoutCtx gets a timeout context for database requests.

@@ -1386,13 +1386,15 @@ func TestShutdownInfo(t *testing.T) {
 	tests := []struct {
 		name      string
 		localInit bool
+		rbf       bool
 	}{
 		{
 			name:      "local node initiated",
 			localInit: true,
 		},
 		{
-			name:      "remote node initiated",
+			name:      "remote node initiated RBF close",
+			rbf:       true,
 			localInit: false,
 		},
 	}
@@ -1402,12 +1404,12 @@ func TestShutdownInfo(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			testShutdownInfo(t, test.localInit)
+			testShutdownInfo(t, test.localInit, test.rbf)
 		})
 	}
 }
 
-func testShutdownInfo(t *testing.T, locallyInitiated bool) {
+func testShutdownInfo(t *testing.T, locallyInitiated, rbf bool) {
 	fullDB, err := MakeTestDB(t)
 	require.NoError(t, err, "unable to make test database")
 
@@ -1418,13 +1420,14 @@ func testShutdownInfo(t *testing.T, locallyInitiated bool) {
 
 	// We haven't persisted any shutdown info for this channel yet.
 	_, err = channel.ShutdownInfo()
-	require.Error(t, err, ErrNoShutdownInfo)
+	require.ErrorIs(t, err, ErrNoShutdownInfo)
 
 	// Construct a new delivery script and create a new ShutdownInfo object.
 	script := []byte{1, 3, 4, 5}
 
 	// Create a ShutdownInfo struct.
 	shutdownInfo := NewShutdownInfo(script, locallyInitiated)
+	shutdownInfo.Rbf.Val = rbf
 
 	// Persist the shutdown info.
 	require.NoError(t, channel.MarkShutdownSent(shutdownInfo))
@@ -1438,6 +1441,7 @@ func testShutdownInfo(t *testing.T, locallyInitiated bool) {
 	info.WhenSome(func(info ShutdownInfo) {
 		require.EqualValues(t, script, info.DeliveryScript.Val)
 		require.Equal(t, locallyInitiated, info.LocalInitiator.Val)
+		require.Equal(t, rbf, info.Rbf.Val)
 	})
 }
 
@@ -1795,6 +1799,46 @@ func TestFinalHtlcs(t *testing.T) {
 	// Test unknown htlc lookup for existing channel.
 	_, err = cdb.LookupFinalHtlc(chanID, unknownHtlcID)
 	require.ErrorIs(t, err, ErrHtlcUnknown)
+}
+
+// TestOnchainFinalHtlcsWithoutOptIn asserts that on-chain final htlc outcomes
+// are stored even if the user did not opt in to storing final resolutions,
+// because the invoice registry relies on them.
+func TestOnchainFinalHtlcsWithoutOptIn(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Use the default opt-out for final resolution history so
+	// recovery cannot depend on an operator enabling optional records.
+	fullDB, err := MakeTestDB(t)
+	require.NoError(t, err, "unable to make test database")
+
+	cdb := fullDB.ChannelStateDB()
+
+	chanID := lnwire.ShortChannelID{
+		BlockHeight: 1,
+		TxIndex:     2,
+		TxPosition:  3,
+	}
+
+	// Act: Persist both a successful claim and a payer reclaim through
+	// the on-chain path that must retain evidence for invoice recovery.
+	err = cdb.PutOnchainFinalHtlcOutcome(chanID, 1, true)
+	require.NoError(t, err)
+
+	err = cdb.PutOnchainFinalHtlcOutcome(chanID, 2, false)
+	require.NoError(t, err)
+
+	// Assert: Read each outcome back and distinguish its result and
+	// on-chain origin, including the failure that must prevent credit.
+	info, err := cdb.LookupFinalHtlc(chanID, 1)
+	require.NoError(t, err)
+	require.True(t, info.Settled)
+	require.False(t, info.Offchain)
+
+	info, err = cdb.LookupFinalHtlc(chanID, 2)
+	require.NoError(t, err)
+	require.False(t, info.Settled)
+	require.False(t, info.Offchain)
 }
 
 // TestHTLCsExtraData tests serialization and deserialization of HTLCs

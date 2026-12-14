@@ -386,20 +386,17 @@ func TestCustomMigration(t *testing.T) {
 				fixture.TearDown(t)
 			})
 
-			dbName := randomDBName(t)
-
-			// Next instantiate the database and run the migrations
-			// including the custom migrations.
+			// Create a fresh Postgres database with cleanup wired
+			// for external clusters before running migrations.
+			dbName := fixture.createEmptyDB(t)
 			t.Logf("Creating new Postgres DB '%s' for testing "+
 				"migrations", dbName)
 
-			_, err := fixture.db.ExecContext(
-				t.Context(), "CREATE DATABASE "+dbName,
-			)
-			require.NoError(t, err)
-
 			cfg := fixture.GetConfig(dbName)
-			var db *PostgresStore
+			var (
+				db  *PostgresStore
+				err error
+			)
 
 			// Run the migration 3 times to test that the migrations
 			// are idempotent.
@@ -561,20 +558,17 @@ func TestMigrationSucceedsAfterDirtyStateMigrationFailure19RC1(t *testing.T) {
 			fixture.TearDown(t)
 		})
 
-		dbName := randomDBName(t)
-
-		// Next instantiate the database and run the migrations
-		// including the custom migrations.
+		// Create a fresh Postgres database with cleanup wired for
+		// external clusters before running migrations.
+		dbName := fixture.createEmptyDB(t)
 		t.Logf("Creating new Postgres DB '%s' for testing "+
 			"migrations", dbName)
 
-		_, err := fixture.db.ExecContext(
-			t.Context(), "CREATE DATABASE "+dbName,
-		)
-		require.NoError(t, err)
-
 		cfg := fixture.GetConfig(dbName)
-		var db *PostgresStore
+		var (
+			db  *PostgresStore
+			err error
+		)
 
 		cfg.SkipMigrations = false
 		db, err = NewPostgresStore(cfg)
@@ -726,4 +720,188 @@ func TestMigrationConfigConsistency(t *testing.T) {
 				"(migrations must be sequential)",
 			m.Name, m.Version, i+1)
 	}
+}
+
+// TestReleaseMigrationsHaveBolt12Tables verifies that the BOLT 12 migrations
+// keep the versions that existing databases record. Every build then applies
+// them under the same versions, and a database stays valid.
+func TestReleaseMigrationsHaveBolt12Tables(t *testing.T) {
+	t.Parallel()
+
+	got := make(map[string]MigrationConfig)
+	for _, m := range GetMigrations() {
+		got[m.Name] = m
+	}
+
+	// The BOLT 12 migrations follow the last earlier release migration,
+	// which has version 19 and schema version 16.
+	for _, want := range []MigrationConfig{
+		{
+			Name:          "000017_offers",
+			Version:       20,
+			SchemaVersion: 17,
+		},
+		{
+			Name:          "000018_bolt12_invoices",
+			Version:       21,
+			SchemaVersion: 18,
+		},
+	} {
+		m := got[want.Name]
+		require.Equal(t, want.Version, m.Version, want.Name)
+		require.Equal(t, want.SchemaVersion, m.SchemaVersion, want.Name)
+	}
+}
+
+// TestApplyMigrationsDowngradeTrackerVersionError verifies that
+// ApplyAllMigrations fails fast with ErrMigrationDowngrade when the
+// migration_tracker version exceeds the latest known migration version.
+func TestApplyMigrationsDowngradeTrackerVersionError(t *testing.T) {
+	t.Parallel()
+
+	ctxb := t.Context()
+	migrations := GetMigrations()
+	latestVersion := migrations[len(migrations)-1].Version
+
+	runSubtest := func(t *testing.T, store DB, insertTrackerSQL string) {
+		// Arrange: migrate the database to the latest known version,
+		// then insert a higher version into migration_tracker to
+		// simulate a database written by a newer binary.
+		require.NoError(t, store.ApplyAllMigrations(ctxb, migrations))
+
+		_, err := store.GetBaseDB().ExecContext(
+			ctxb, insertTrackerSQL, latestVersion+1,
+		)
+		require.NoError(t, err)
+
+		// Act: run ApplyAllMigrations with the current binary's
+		// migration list.
+		err = store.ApplyAllMigrations(ctxb, migrations)
+
+		// Assert: downgrade guard rejects the newer tracker version.
+		require.ErrorIs(t, err, ErrMigrationDowngrade)
+	}
+
+	t.Run("SQLite", func(t *testing.T) {
+		dbFile := filepath.Join(t.TempDir(), "downgrade_tracker.sqlite")
+		store, err := NewSqliteStore(&SqliteConfig{
+			SkipMigrations: false,
+		}, dbFile)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, store.DB.Close())
+		})
+
+		runSubtest(
+			t, store,
+			"INSERT INTO migration_tracker "+
+				"(version, migration_time) "+
+				"VALUES (?, CURRENT_TIMESTAMP)",
+		)
+	})
+
+	t.Run("Postgres", func(t *testing.T) {
+		fixture := NewTestPgFixture(
+			t, DefaultPostgresFixtureLifetime,
+		)
+		t.Cleanup(func() {
+			fixture.TearDown(t)
+		})
+
+		dbName := fixture.createEmptyDB(t)
+		cfg := fixture.GetConfig(dbName)
+		cfg.SkipMigrations = false
+		store, err := NewPostgresStore(cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, store.DB.Close())
+		})
+
+		runSubtest(
+			t, store,
+			"INSERT INTO migration_tracker "+
+				"(version, migration_time) "+
+				"VALUES ($1, NOW())",
+		)
+	})
+}
+
+// TestApplyMigrationsDowngradeSchemaVersionError verifies that
+// ApplyAllMigrations fails fast with ErrMigrationDowngrade when the
+// golang-migrate schema version exceeds the latest known schema version even if
+// migration_tracker is not ahead. The tracker starts one migration behind the
+// latest version so that the migration loop would run, which proves that the
+// guard rejects the database before any migration is applied.
+func TestApplyMigrationsDowngradeSchemaVersionError(t *testing.T) {
+	t.Parallel()
+
+	ctxb := t.Context()
+	migrations := GetMigrations()
+	var latestSchemaVersion int
+	for _, m := range migrations {
+		if m.SchemaVersion > latestSchemaVersion {
+			latestSchemaVersion = m.SchemaVersion
+		}
+	}
+
+	runSubtest := func(t *testing.T, store DB,
+		setSchemaVersion func(int, bool) error) {
+
+		// Arrange: migrate to all but the latest migration, then bump
+		// the golang-migrate schema version above latestSchemaVersion
+		// while leaving migration_tracker one version behind.
+		prevMigrations := migrations[:len(migrations)-1]
+		prevVersion := prevMigrations[len(prevMigrations)-1].Version
+		require.NoError(
+			t, store.ApplyAllMigrations(ctxb, prevMigrations),
+		)
+		require.NoError(
+			t, setSchemaVersion(latestSchemaVersion+1, false),
+		)
+
+		// Act: run ApplyAllMigrations with the current binary's
+		// migration list.
+		err := store.ApplyAllMigrations(ctxb, migrations)
+
+		// Assert: downgrade guard rejects the newer schema version
+		// before the pending latest migration is applied.
+		require.ErrorIs(t, err, ErrMigrationDowngrade)
+
+		version, err := store.GetBaseDB().GetDatabaseVersion(ctxb)
+		require.NoError(t, err)
+		require.EqualValues(t, prevVersion, version)
+	}
+
+	t.Run("SQLite", func(t *testing.T) {
+		dbFile := filepath.Join(t.TempDir(), "downgrade_schema.sqlite")
+		store, err := NewSqliteStore(&SqliteConfig{
+			SkipMigrations: false,
+		}, dbFile)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, store.DB.Close())
+		})
+
+		runSubtest(t, store, store.SetSchemaVersion)
+	})
+
+	t.Run("Postgres", func(t *testing.T) {
+		fixture := NewTestPgFixture(
+			t, DefaultPostgresFixtureLifetime,
+		)
+		t.Cleanup(func() {
+			fixture.TearDown(t)
+		})
+
+		dbName := fixture.createEmptyDB(t)
+		cfg := fixture.GetConfig(dbName)
+		cfg.SkipMigrations = false
+		store, err := NewPostgresStore(cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, store.DB.Close())
+		})
+
+		runSubtest(t, store, store.SetSchemaVersion)
+	})
 }

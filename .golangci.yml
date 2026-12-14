@@ -3,10 +3,11 @@ version: "2"
 run:
   # If you change this please also update GO_VERSION in Makefile (then run
   # `make lint` to see where else it needs to be updated as well).
-  go: "1.27.3"
+  go: "1.27.5"
 
-  # Abort after 10 minutes.
-  timeout: 10m
+  # Package loading can take nine minutes on CI runners; allow time for
+  # analysis as well while keeping the overall run bounded.
+  timeout: 15m
 
   build-tags:
     - autopilotrpc
@@ -183,9 +184,6 @@ linters:
         - google.golang.org/protobuf
         - github.com/lightningnetwork/lnd/sqldb
         - github.com/lightningnetwork/lightning-onion
-        # Temporary pins for confirmation-controlled lease expiry.
-        - github.com/btcsuite/btcwallet
-        - github.com/btcsuite/btcwallet/wtxmgr
         # The sqldb/v2 module uses a fork of golang-migrate with custom
         # functionality that is not yet available upstream.
         - github.com/golang-migrate/migrate/v4

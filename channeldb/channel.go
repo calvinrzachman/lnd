@@ -1457,20 +1457,17 @@ func (c *ChannelStateDB) AdvanceCommitChainTail(channel *OpenChannel,
 		}
 
 		// Persist the unsigned acked updates that are not included
-		// in their new commitment.
+		// in their new commitment. None are stored until we first
+		// revoke a commitment of our own, so a new channel has none,
+		// but we must still go on to persist the local updates below.
+		var unsignedUpdates []LogUpdate
 		updateBytes := chanBucket.Get(unsignedAckedUpdatesKey)
-		if updateBytes == nil {
-			// This shouldn't normally happen as we always store
-			// the number of updates, but could still be
-			// encountered by nodes that are upgrading.
-			newRemoteCommit = &newCommit.Commitment
-			return nil
-		}
-
-		r := bytes.NewReader(updateBytes)
-		unsignedUpdates, err := deserializeLogUpdates(r)
-		if err != nil {
-			return err
+		if updateBytes != nil {
+			r := bytes.NewReader(updateBytes)
+			unsignedUpdates, err = deserializeLogUpdates(r)
+			if err != nil {
+				return err
+			}
 		}
 
 		var validUpdates []LogUpdate
@@ -1870,10 +1867,24 @@ func updateClosedOutpointIndex(tx kvdb.RwTx, chanKey []byte) error {
 // archiveClosedChannel writes the immutable close-time records of the
 // channel: a copy of the open-channel state under historicalChannelBucket
 // (with the supplied close statuses OR'd into chanStatus) and the close
-// summary under closeSummaryBucket.
+// summary under closeSummaryBucket. It also deletes temporary opening records.
 func archiveClosedChannel(tx kvdb.RwTx, chanKey []byte,
 	chanState *OpenChannel, summary *ChannelCloseSummary,
 	statuses ...ChannelStatus) error {
+
+	// A channel can close before the funding manager announces it. Remove
+	// its temporary records in the same transaction as the close.
+	outPoint := chanState.FundingOutpoint
+	err := cstate.DeleteChannelOpeningState(tx, openingStateKey(outPoint))
+	if err != nil && !errors.Is(err, ErrChannelNotFound) {
+		return err
+	}
+
+	chanID := lnwire.NewChanIDFromOutPoint(outPoint)
+	err = deleteInitialForwardingPolicy(tx, chanID)
+	if err != nil && !errors.Is(err, ErrChannelNotFound) {
+		return err
+	}
 
 	historicalBucket, err := tx.CreateTopLevelBucket(
 		historicalChannelBucket,

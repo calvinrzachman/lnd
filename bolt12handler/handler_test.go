@@ -4,16 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/bolt12"
+	"github.com/lightningnetwork/lnd/bolt12handler/envelope"
 	"github.com/lightningnetwork/lnd/clock"
 	"github.com/lightningnetwork/lnd/fn/v2"
-	"github.com/lightningnetwork/lnd/invoices"
-	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/offers"
 	"github.com/lightningnetwork/lnd/routing"
@@ -22,14 +22,13 @@ import (
 )
 
 // TestHandleInvoiceRequest_FullFlow verifies that the handler replies with a
-// signed invoice and notifies an Open event that carries the terms of that
-// invoice.
+// signed invoice for the offer, with a blinded path whose envelope names the
+// offer.
 func TestHandleInvoiceRequest_FullFlow(t *testing.T) {
 	t.Parallel()
 
 	nodeKey := testKey(t)
 	store := newMockOfferStore()
-	notifier := &mockNotifier{}
 	replier := &mockReplier{}
 
 	// The builder records the path id and fails, so the handler uses the
@@ -37,8 +36,9 @@ func TestHandleInvoiceRequest_FullFlow(t *testing.T) {
 	builder := &fakePathBuilder{err: errors.New("no paths")}
 
 	handler, err := NewHandler(
-		store, notifier, replier, newPrivKeySigner(nodeKey),
-		builder, clock.NewDefaultClock(), testChainHash(),
+		store, replier, newPrivKeySigner(nodeKey),
+		testPathIDKey(nodeKey), builder, clock.NewDefaultClock(),
+		testChainHash(),
 		testFinalCLTVDelta,
 	)
 	require.NoError(t, err)
@@ -62,53 +62,22 @@ func TestHandleInvoiceRequest_FullFlow(t *testing.T) {
 
 	// Handle the request.
 	ctx := t.Context()
-	err = handler.HandleInvoiceRequest(ctx, invreqBytes, replyPath)
+	err = handler.HandleInvoiceRequest(
+		ctx, invreqBytes, replyPath, nil, nil,
+	)
 	require.NoError(t, err)
 
-	// Verify invoice notification was sent (no DB write).
-	require.Len(t, notifier.invoices, 1)
-	inv := notifier.invoices[0]
-	require.True(t, inv.IsBolt12)
-	require.Equal(t, fn.Some(stored.ID), inv.OfferID)
-	require.Equal(t, []byte("test offer"), inv.Memo)
-	require.Equal(t,
-		lnwire.MilliSatoshi(10000), inv.Terms.Value,
-	)
-
-	// Verify the preimage is set and hashes to the registered payment hash.
-	require.NotNil(t, inv.Terms.PaymentPreimage)
-	expectedHash := inv.Terms.PaymentPreimage.Hash()
-	require.Equal(t, expectedHash, notifier.hashes[0])
-
-	// The reply carries the signed invoice, and the event must match its
-	// terms.
 	require.Len(t, replier.replies, 1)
 	sent, err := bolt12.DecodeInvoice(replier.replies[0])
 	require.NoError(t, err)
 
-	createdAt := sent.InvoiceCreatedAt.UnwrapOrFailV(t)
-	require.Equal(t, int64(createdAt), inv.CreationDate.Unix())
-
-	paymentHash := sent.InvoicePaymentHash.UnwrapOrFailV(t)
-	require.Equal(t, lntypes.Hash(paymentHash), notifier.hashes[0])
-
 	amount := sent.InvoiceAmount.UnwrapOrFailV(t)
-	require.EqualValues(t, amount, inv.Terms.Value)
+	require.EqualValues(t, 10000, amount)
 
 	features := sent.InvoiceFeatures.UnwrapOrFailV(t)
-	require.Equal(t,
-		lnwire.NewFeatureVector(&features, lnwire.Features),
-		inv.Terms.Features,
-	)
-	require.True(t, inv.Terms.Features.HasFeature(lnwire.MPPOptional))
-
-	encoded, err := bolt12.EncodeInvoiceString(sent)
-	require.NoError(t, err)
-	require.Equal(t, encoded, string(inv.PaymentRequest))
+	require.True(t, features.IsSet(lnwire.MPPOptional))
 
 	require.True(t, sent.InvoiceRelativeExp.IsNone())
-	require.Equal(t, bolt12.DefaultInvoiceRelativeExpiry, inv.Terms.Expiry)
-	require.EqualValues(t, testFinalCLTVDelta, inv.Terms.FinalCltvDelta)
 
 	// The single-hop path asks the payer for the delta plus the padding.
 	payInfos := sent.InvoiceBlindedPay.UnwrapOrFailV(t).Infos
@@ -117,15 +86,26 @@ func TestHandleInvoiceRequest_FullFlow(t *testing.T) {
 		testFinalCLTVDelta+routing.BlockPadding,
 		payInfos[0].CltvExpiryDelta,
 	)
-	require.Equal(t, builder.gotPathID, inv.Terms.PaymentAddr[:])
+	require.Len(t, builder.gotPathID, 32)
+
+	// The envelope binds the invoice to the offer it answers.
+	data, err := envelope.Decode(builder.gotEnvelope)
+	require.NoError(t, err)
+	require.Equal(t, fn.Some(stored.Hash), data.OfferHash)
+
+	payerID := sent.InvreqPayerID.UnwrapOrFailV(t)
 	require.Equal(t,
-		payerKey.PubKey().SerializeCompressed(), inv.InvreqPayerID,
+		payerKey.PubKey().SerializeCompressed(),
+		payerID.SerializeCompressed(),
 	)
 }
 
 // mockOfferStore implements offers.Store for testing.
 type mockOfferStore struct {
 	offers map[[32]byte]*offers.Offer
+
+	// err, if set, is the error of each offer lookup.
+	err error
 }
 
 func newMockOfferStore() *mockOfferStore {
@@ -146,6 +126,10 @@ func (m *mockOfferStore) InsertOffer(_ context.Context, offer *offers.Offer) (
 func (m *mockOfferStore) GetOfferByHash(_ context.Context,
 	offerHash [32]byte) (*offers.Offer, error) {
 
+	if m.err != nil {
+		return nil, m.err
+	}
+
 	if o, ok := m.offers[offerHash]; ok {
 		return o, nil
 	}
@@ -153,23 +137,60 @@ func (m *mockOfferStore) GetOfferByHash(_ context.Context,
 	return nil, offers.ErrOfferNotFound
 }
 
-// mockNotifier captures BOLT 12 invoice notifications during the handler flow.
-type mockNotifier struct {
-	invoices []*invoices.Invoice
-	hashes   []lntypes.Hash
+// ListOffers returns no offers.
+func (m *mockOfferStore) ListOffers(_ context.Context, _ int64,
+	_ uint32) ([]*offers.Offer, error) {
+
+	return nil, nil
 }
 
-func (m *mockNotifier) NotifyNewBolt12Invoice(_ context.Context,
-	hash lntypes.Hash, invoice *invoices.Invoice) {
+func (m *mockOfferStore) DisableOffer(_ context.Context,
+	offerHash [32]byte) error {
 
-	m.invoices = append(m.invoices, invoice)
-	m.hashes = append(m.hashes, hash)
+	o, ok := m.offers[offerHash]
+	if !ok {
+		return offers.ErrOfferNotFound
+	}
+	o.IsDisabled = true
+
+	return nil
 }
 
-// mockReplier captures reply invocations and returns err.
+func (m *mockOfferStore) EnableOffer(_ context.Context,
+	offerHash [32]byte) error {
+
+	o, ok := m.offers[offerHash]
+	if !ok {
+		return offers.ErrOfferNotFound
+	}
+	o.IsDisabled = false
+
+	return nil
+}
+
+// mockReplier captures reply invocations and returns err for an invoice.
 type mockReplier struct {
 	replies [][]byte
 	err     error
+
+	// errorPayloads are the sent invoice_error payloads, and errorTexts
+	// their error texts.
+	errorPayloads [][]byte
+	errorTexts    []string
+}
+
+func (m *mockReplier) SendInvoiceError(_ context.Context, errBytes []byte,
+	_ *sphinx.BlindedPath) error {
+
+	ie, err := bolt12.DecodeInvoiceError(errBytes)
+	if err != nil {
+		return err
+	}
+
+	m.errorPayloads = append(m.errorPayloads, errBytes)
+	m.errorTexts = append(m.errorTexts, ie.ErrorMessage())
+
+	return nil
 }
 
 func (m *mockReplier) SendInvoiceReply(_ context.Context, invoiceBytes []byte,
@@ -240,9 +261,9 @@ func buildSignedInvreqBytes(t *testing.T, offer *bolt12.Offer,
 	return finalBytes
 }
 
-// TestHandleInvoiceRequestErrors verifies that the handler returns the error
-// of each step that refuses a request. The reader checks the quantity and the
-// amount, so one reader rule shows that the handler runs the reader.
+// TestHandleInvoiceRequestErrors verifies that the handler returns the error of
+// each step that refuses a request, and that it answers a rejected request with
+// one invoice_error.
 func TestHandleInvoiceRequestErrors(t *testing.T) {
 	t.Parallel()
 
@@ -253,6 +274,7 @@ func TestHandleInvoiceRequestErrors(t *testing.T) {
 	payerKey, _ := btcec.PrivKeyFromBytes(payerSeed[:])
 
 	errReply := errors.New("reply failed")
+	errDisk := errors.New("disk full")
 
 	now := time.Unix(4102444800, 0)
 
@@ -260,12 +282,29 @@ func TestHandleInvoiceRequestErrors(t *testing.T) {
 		name         string
 		invreqAmount uint64
 		noReplyPath  bool
-		unsigned     bool
-		unstored     bool
-		disabled     bool
-		expired      bool
-		replyErr     error
-		wantErr      error
+		undecodable  bool
+
+		// unsigned sends a placeholder signature, because the codec
+		// refuses to sign a request that breaks a reader rule.
+		unsigned    bool
+		wrongSigner bool
+		otherChain  bool
+		quantityMax uint64
+		evenFeature bool
+		currency    bool
+
+		// overflow asks for 2 items of an offer for 2^63 msat with no
+		// quantity limit and no invreq_amount.
+		overflow bool
+
+		storeErr error
+		disabled bool
+		expired  bool
+		replyErr error
+		wantErr  error
+
+		// wantText is the text of the sent invoice_error, if any.
+		wantText string
 	}{
 		{
 			name:         "no reply path",
@@ -274,28 +313,82 @@ func TestHandleInvoiceRequestErrors(t *testing.T) {
 			wantErr:      errNoReplyPath,
 		},
 		{
-			name:         "reader rule",
+			name:        "undecodable",
+			undecodable: true,
+		},
+		{
+			name:         "amount",
 			invreqAmount: 5000,
 			unsigned:     true,
 			wantErr:      bolt12.ErrAmountBelowExpected,
+			wantText: bolt12.ErrAmountBelowExpected.Error() +
+				": invreq_amount 5000 below expected 10000",
 		},
 		{
-			name:         "offer not found",
+			name:         "quantity",
 			invreqAmount: 10000,
-			unstored:     true,
-			wantErr:      offers.ErrOfferNotFound,
+			unsigned:     true,
+			quantityMax:  5,
+			wantErr:      bolt12.ErrQuantityMissing,
+			wantText:     bolt12.ErrQuantityMissing.Error(),
+		},
+		{
+			name:         "chain",
+			invreqAmount: 10000,
+			otherChain:   true,
+			wantErr:      bolt12.ErrUnsupportedChain,
+			wantText:     bolt12.ErrUnsupportedChain.Error(),
+		},
+		{
+			name:         "signature",
+			invreqAmount: 10000,
+			wrongSigner:  true,
+			wantErr:      bolt12.ErrInvalidSignature,
+			wantText:     bolt12.ErrInvalidSignature.Error(),
+		},
+		{
+			name:         "features",
+			invreqAmount: 10000,
+			unsigned:     true,
+			evenFeature:  true,
+			wantErr:      bolt12.ErrUnknownEvenFeature,
+			wantText: bolt12.ErrUnknownEvenFeature.Error() +
+				": bit 100",
+		},
+		{
+			name:         "store error",
+			invreqAmount: 10000,
+			storeErr: fmt.Errorf("db at /secret/path: %w",
+				errDisk),
+			wantErr:  errDisk,
+			wantText: textInternalError,
 		},
 		{
 			name:         "offer disabled",
 			invreqAmount: 10000,
 			disabled:     true,
 			wantErr:      ErrOfferDisabled,
+			wantText:     ErrOfferDisabled.Error(),
 		},
 		{
 			name:         "offer expired",
 			invreqAmount: 10000,
 			expired:      true,
 			wantErr:      bolt12.ErrOfferExpired,
+			wantText:     bolt12.ErrOfferExpired.Error(),
+		},
+		{
+			name:         "currency",
+			invreqAmount: 10000,
+			currency:     true,
+			wantErr:      errCurrencyConversion,
+			wantText:     errCurrencyConversion.Error(),
+		},
+		{
+			name:     "amount overflow",
+			overflow: true,
+			wantErr:  errAmountOverflow,
+			wantText: errAmountOverflow.Error(),
 		},
 		{
 			name:         "reply fails",
@@ -310,17 +403,28 @@ func TestHandleInvoiceRequestErrors(t *testing.T) {
 			t.Parallel()
 
 			store := newMockOfferStore()
-			notifier := &mockNotifier{}
+			store.err = tc.storeErr
+			replier := &mockReplier{err: tc.replyErr}
+			chain := testChainHash()
+			if tc.otherChain {
+				chain = [32]byte{1}
+			}
 			handler, err := NewHandler(
-				store, notifier,
-				&mockReplier{err: tc.replyErr},
-				newPrivKeySigner(nodeKey), nil,
-				clock.NewTestClock(now), testChainHash(),
+				store, replier, newPrivKeySigner(nodeKey),
+				testPathIDKey(nodeKey), nil,
+				clock.NewTestClock(now), chain,
 				testFinalCLTVDelta,
 			)
 			require.NoError(t, err)
 
-			offer := testOffer(t, nodeKey, 10000)
+			offerAmount := uint64(10000)
+			if tc.overflow {
+				offerAmount = 1 << 63
+			}
+			offer := testOffer(t, nodeKey, offerAmount)
+			if tc.overflow {
+				setQuantityMax(offer, 0)
+			}
 			if tc.expired {
 				expiry := bolt12.TUint64(now.Unix() - 1)
 				offer.OfferAbsoluteExpiry = tlv.SomeRecordT(
@@ -329,24 +433,49 @@ func TestHandleInvoiceRequestErrors(t *testing.T) {
 					),
 				)
 			}
-			if !tc.unstored {
-				stored := storeOffer(t, store, offer)
-				stored.IsDisabled = tc.disabled
+			if tc.quantityMax > 0 {
+				setQuantityMax(offer, tc.quantityMax)
 			}
+			if tc.currency {
+				offer.OfferCurrency = tlv.SomeRecordT(
+					tlv.NewPrimitiveRecord[tlv.TlvType6](
+						tlv.Blob("USD"),
+					),
+				)
+			}
+			stored := storeOffer(t, store, offer)
+			stored.IsDisabled = tc.disabled
 
 			ir := testInvoiceRequest(
 				t, offer, payerKey, tc.invreqAmount,
 			)
+			if tc.overflow {
+				ir.InvreqQuantity = tlv.SomeRecordT(
+					tlv.RecordT[
+						tlv.TlvType86, bolt12.TUint64,
+					]{Val: 2},
+				)
+			}
+			if tc.evenFeature {
+				features := lnwire.NewRawFeatureVector(100)
+				ir.InvreqFeatures = tlv.SomeRecordT(
+					tlv.NewRecordT[tlv.TlvType84](
+						*features,
+					),
+				)
+			}
 
-			// The codec refuses to sign a request that breaks a
-			// reader rule, so encode the records directly. The
-			// reader checks the signature after the amount, so a
-			// placeholder signature reaches the amount rule.
+			// The reader checks the signature last, so a
+			// placeholder signature reaches the other rules.
 			var sig [64]byte
+			signer := payerKey
+			if tc.wrongSigner {
+				signer = nodeKey
+			}
 			if !tc.unsigned {
 				var err error
 				sig, err = bolt12.SignInvoiceRequest(
-					ir, payerKey,
+					ir, signer,
 				)
 				require.NoError(t, err)
 			}
@@ -359,6 +488,10 @@ func TestHandleInvoiceRequestErrors(t *testing.T) {
 			var buf bytes.Buffer
 			err = lnwire.EncodePureTLVMessage(ir, &buf)
 			require.NoError(t, err)
+			invreq := buf.Bytes()
+			if tc.undecodable {
+				invreq = []byte{0xff}
+			}
 
 			replyPath := &sphinx.BlindedPath{
 				IntroductionPoint: nodeKey.PubKey(),
@@ -367,13 +500,361 @@ func TestHandleInvoiceRequestErrors(t *testing.T) {
 				replyPath = nil
 			}
 			err = handler.HandleInvoiceRequest(
-				t.Context(), buf.Bytes(), replyPath,
+				t.Context(), invreq, replyPath, nil, nil,
 			)
-			require.ErrorIs(t, err, tc.wantErr)
+			if tc.undecodable {
+				require.Error(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
 
-			// A rejected request, or an invoice that could not be
-			// sent, must not reach the subscribers.
-			require.Empty(t, notifier.invoices)
+			// The failed invoice send is the only case that sends
+			// an invoice.
+			if tc.replyErr == nil {
+				require.Empty(t, replier.replies)
+			}
+
+			if tc.wantText == "" {
+				require.Empty(t, replier.errorTexts)
+
+				return
+			}
+			require.Equal(
+				t, []string{tc.wantText}, replier.errorTexts,
+			)
+
+			// The store error stays on this node.
+			require.NotContains(
+				t, string(replier.errorPayloads[0]), "secret",
+			)
 		})
 	}
+}
+
+// TestHandleInvoiceRequestUnknownOfferSilent verifies that an unknown offer and
+// a request that arrived on a path that is not the offer's get no
+// invoice_error, so a prober cannot tell which check failed. This holds also
+// when the request breaks a reader rule.
+func TestHandleInvoiceRequestUnknownOfferSilent(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+
+		// handle sends a request that the handler rejects.
+		handle func(t *testing.T, r *requestSetup) error
+		err    error
+	}{
+		{
+			name: "unknown offer",
+			handle: func(t *testing.T, r *requestSetup) error {
+				delete(r.store.offers, r.stored.Hash)
+
+				return r.handle(t, r.pathID)
+			},
+			err: offers.ErrOfferNotFound,
+		},
+		{
+			name: "wrong path id",
+			handle: func(t *testing.T, r *requestSetup) error {
+				other := testPathIDKey(testKey(t)).New(
+					PathIDOffer, [32]byte{9},
+				)
+
+				return r.handle(t, other[:])
+			},
+			err: ErrWrongArrivalPath,
+		},
+		{
+			name: "no arrival path",
+			handle: func(t *testing.T, r *requestSetup) error {
+				r.pathKey = nil
+
+				return r.handle(t, r.pathID)
+			},
+			err: ErrWrongArrivalPath,
+		},
+		{
+			name: "unknown offer on another chain",
+			handle: func(t *testing.T, r *requestSetup) error {
+				delete(r.store.offers, r.stored.Hash)
+				r.handler.activeChain = [32]byte{1}
+
+				return r.handle(t, r.pathID)
+			},
+			err: offers.ErrOfferNotFound,
+		},
+		{
+			name: "wrong path id on another chain",
+			handle: func(t *testing.T, r *requestSetup) error {
+				r.handler.activeChain = [32]byte{1}
+				other := testPathIDKey(testKey(t)).New(
+					PathIDOffer, [32]byte{9},
+				)
+
+				return r.handle(t, other[:])
+			},
+			err: ErrWrongArrivalPath,
+		},
+	}
+
+	for _, tc := range tests {
+		r := newRequestSetup(t, true)
+		require.ErrorIs(t, tc.handle(t, r), tc.err, tc.name)
+		require.Empty(t, r.replier.replies, tc.name)
+		require.Empty(t, r.replier.errorPayloads, tc.name)
+	}
+
+	// An offer without offer_paths ignores a request that arrived on a
+	// path of this node.
+	r := newRequestSetup(t, false)
+	own := r.handler.pathIDKey.New(PathIDOffer, [32]byte{9})
+	require.ErrorIs(t, r.handle(t, own[:]), ErrArrivedOnBlindedPath)
+	require.Empty(t, r.replier.errorPayloads)
+}
+
+// TestNewHandlerZeroPathIDKey verifies that a handler refuses the zero path id
+// key, because anybody can compute path ids under it.
+func TestNewHandlerZeroPathIDKey(t *testing.T) {
+	t.Parallel()
+
+	_, err := NewHandler(
+		newMockOfferStore(), &mockReplier{},
+		newPrivKeySigner(testKey(t)), PathIDKey{}, nil,
+		clock.NewDefaultClock(), testChainHash(), testFinalCLTVDelta,
+	)
+	require.ErrorContains(t, err, "no path id key")
+}
+
+// ecdhCountingSigner counts the ECDH calls, which a remote signer serves with
+// one RPC each.
+type ecdhCountingSigner struct {
+	*privKeySigner
+
+	ecdhCalls int
+}
+
+// ECDH counts the call and returns the shared secret.
+func (s *ecdhCountingSigner) ECDH(pub *btcec.PublicKey) ([32]byte, error) {
+	s.ecdhCalls++
+
+	return s.privKeySigner.ECDH(pub)
+}
+
+// requestSetup is a handler with a stored offer and a request for it that
+// arrived under pathKey.
+type requestSetup struct {
+	handler *Handler
+	signer  *ecdhCountingSigner
+	replier *mockReplier
+
+	invreq    []byte
+	replyPath *sphinx.BlindedPath
+	pathKey   *btcec.PublicKey
+
+	// arrivalID is the blinded node id of the offer path that the request
+	// arrived on, and pathID is the path id of that path, if the offer has
+	// paths.
+	arrivalID *btcec.PublicKey
+	pathID    []byte
+
+	// store holds the offer, and stored is its store record.
+	store  *mockOfferStore
+	stored *offers.Offer
+}
+
+// newRequestSetup returns a setup for an offer. The offer names the node only
+// by the blinded node id of its path if withPaths is set, and by its node key
+// otherwise.
+func newRequestSetup(t *testing.T, withPaths bool) *requestSetup {
+	t.Helper()
+
+	nodeKey := testKey(t)
+	signer := &ecdhCountingSigner{privKeySigner: newPrivKeySigner(nodeKey)}
+	pathIDKey := testPathIDKey(nodeKey)
+
+	pathKey := newPathKey(t)
+	arrivalID, err := blindedNodeID(signer.privKeySigner, pathKey)
+	require.NoError(t, err)
+
+	offer := testOffer(t, nodeKey, 10000)
+	if withPaths {
+		introNode, err := lnwire.NewPubkeyIntro(testKey2(t).PubKey())
+		require.NoError(t, err)
+
+		offer.OfferIssuerID = tlv.OptionalRecordT[
+			tlv.TlvType22, *btcec.PublicKey,
+		]{}
+		offer.OfferPaths = tlv.SomeRecordT(
+			tlv.NewRecordT[tlv.TlvType16](lnwire.BlindedPaths{
+				Paths: []lnwire.BlindedPath{{
+					IntroductionNode: introNode,
+					BlindingPoint:    newPathKey(t),
+					Hops: []lnwire.BlindedHop{{
+						BlindedNodeID: arrivalID,
+					}},
+				}},
+			}),
+		)
+	}
+	store := newMockOfferStore()
+	stored := storeOffer(t, store, offer)
+
+	offerHash, err := bolt12.OfferHashWithoutPaths(offer)
+	require.NoError(t, err)
+	pathID := pathIDKey.New(PathIDOffer, offerHash)
+
+	// The payment path starts at a peer, so the invoice does not name the
+	// node.
+	peerPath, err := buildSingleHopBlindedPath(
+		testKey2(t).PubKey(), []byte{1}, nil,
+	)
+	require.NoError(t, err)
+	builder := &fakePathBuilder{result: &PaymentPathResult{
+		Paths: []lnwire.BlindedPath{peerPath},
+		PayInfos: []bolt12.BlindedPayInfo{{
+			HtlcMaximumMsat: 10000,
+		}},
+	}}
+
+	replier := &mockReplier{}
+	handler, err := NewHandler(
+		store, replier, signer, pathIDKey, builder,
+		clock.NewDefaultClock(), testChainHash(), testFinalCLTVDelta,
+	)
+	require.NoError(t, err)
+
+	payerKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	// An offer without offer_paths is requested without a path id.
+	var arrivalPathID []byte
+	if withPaths {
+		arrivalPathID = pathID[:]
+	}
+
+	return &requestSetup{
+		handler: handler,
+		signer:  signer,
+		replier: replier,
+		invreq:  buildSignedInvreqBytes(t, offer, payerKey, 0),
+		replyPath: &sphinx.BlindedPath{
+			IntroductionPoint: payerKey.PubKey(),
+		},
+		pathKey:   pathKey,
+		arrivalID: arrivalID,
+		pathID:    arrivalPathID,
+		store:     store,
+		stored:    stored,
+	}
+}
+
+// handle passes the request to the handler under the given path id.
+func (r *requestSetup) handle(t *testing.T, pathID []byte) error {
+	t.Helper()
+
+	return r.handler.HandleInvoiceRequest(
+		t.Context(), r.invreq, r.replyPath, r.pathKey, pathID,
+	)
+}
+
+// TestHandleInvoiceRequestOneECDH verifies that the handler derives the key of
+// the arrival path with one ECDH call for an offer with offer_paths, and with
+// none for an offer without them.
+func TestHandleInvoiceRequestOneECDH(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		withPaths bool
+		wantCalls int
+	}{
+		{
+			name:      "offer paths",
+			withPaths: true,
+			wantCalls: 1,
+		},
+		{
+			name: "no offer paths",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newRequestSetup(t, tc.withPaths)
+			require.NoError(t, r.handle(t, r.pathID))
+			require.Equal(t, tc.wantCalls, r.signer.ecdhCalls)
+		})
+	}
+}
+
+// TestHandleInvoiceRequestBlindedIdentity verifies that the handler signs the
+// invoice of an offer with offer_paths under the blinded node id of the path
+// that the request arrived on.
+func TestHandleInvoiceRequestBlindedIdentity(t *testing.T) {
+	t.Parallel()
+
+	r := newRequestSetup(t, true)
+	require.NoError(t, r.handle(t, r.pathID))
+
+	require.Len(t, r.replier.replies, 1)
+	invoice, err := bolt12.DecodeInvoice(r.replier.replies[0])
+	require.NoError(t, err)
+	require.True(t, r.arrivalID.IsEqual(
+		invoice.InvoiceNodeID.UnwrapOrFailV(t),
+	))
+}
+
+// TestHandleInvoiceRequestWrongPathDisabled verifies that the handler checks
+// the arrival path before the offer state. Otherwise the disabled state of a
+// blinded offer tells a prober that this node issued the offer.
+func TestHandleInvoiceRequestWrongPathDisabled(t *testing.T) {
+	t.Parallel()
+
+	r := newRequestSetup(t, true)
+	r.stored.IsDisabled = true
+	other := testPathIDKey(testKey(t)).New(PathIDOffer, [32]byte{9})
+
+	err := r.handle(t, other[:])
+	require.ErrorIs(t, err, ErrWrongArrivalPath)
+	require.NotErrorIs(t, err, ErrOfferDisabled)
+	require.Empty(t, r.replier.replies)
+	require.Empty(t, r.replier.errorPayloads)
+}
+
+// TestHandleInvoiceRequestNoBlindedOfferPath verifies that the handler answers
+// a request for an offer with offer_paths with the text of
+// errNoBlindedOfferPath when it finds no multi-hop payment path.
+func TestHandleInvoiceRequestNoBlindedOfferPath(t *testing.T) {
+	t.Parallel()
+
+	r := newRequestSetup(t, true)
+	r.handler.paymentPathBuilder = &fakePathBuilder{
+		err: errors.New("no paths"),
+	}
+
+	require.ErrorIs(t, r.handle(t, r.pathID), errNoBlindedOfferPath)
+	require.Empty(t, r.replier.replies)
+	require.Equal(
+		t, []string{errNoBlindedOfferPath.Error()},
+		r.replier.errorTexts,
+	)
+}
+
+// TestHandleInvoiceRequestErrorTextOnly verifies that the invoice_error sets
+// only the error text, and neither erroneous_field nor suggested_value.
+func TestHandleInvoiceRequestErrorTextOnly(t *testing.T) {
+	t.Parallel()
+
+	r := newRequestSetup(t, false)
+	r.stored.IsDisabled = true
+	require.ErrorIs(t, r.handle(t, nil), ErrOfferDisabled)
+	require.Len(t, r.replier.errorPayloads, 1)
+
+	ie, err := bolt12.DecodeInvoiceError(r.replier.errorPayloads[0])
+	require.NoError(t, err)
+	require.True(t, ie.ErroneousField.IsNone())
+	require.True(t, ie.SuggestedValue.IsNone())
 }

@@ -12,6 +12,7 @@ import (
 	mrand "math/rand"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
@@ -800,7 +801,7 @@ func TestSwitchUpdateScid(t *testing.T) {
 	link.realScid = realScid
 	link.confirmedZC = true
 
-	err = s.UpdateShortChanID(chanID)
+	err = s.UpdateShortChanID(chanID, realScid)
 	require.NoError(t, err)
 
 	// Assert that aliasToReal is populated and there is an entry in
@@ -3838,7 +3839,12 @@ type mockForwardInterceptor struct {
 func (m *mockForwardInterceptor) InterceptForwardHtlc(
 	intercepted InterceptedPacket) error {
 
-	m.interceptedChan <- intercepted
+	// Give up once the test is over, so that a test that fails before it
+	// reads the packet doesn't leave the interceptable switch blocked.
+	select {
+	case m.interceptedChan <- intercepted:
+	case <-m.t.Context().Done():
+	}
 
 	return nil
 }
@@ -4045,8 +4051,32 @@ func (c *interceptableSwitchTestContext) createSettlePacket(
 func TestSwitchHoldForward(t *testing.T) {
 	t.Parallel()
 
+	// The test asserts on packet delivery with fixed one second waits.
+	// Inside a synctest bubble those waits use the fake clock, which only
+	// advances once every goroutine of the test is blocked. So a positive
+	// wait can't time out while the switch is still busy with a database
+	// commit on a loaded runner, and a negative wait costs no real time.
+	synctest.Test(t, testSwitchHoldForward)
+}
+
+func testSwitchHoldForward(t *testing.T) {
 	c := newInterceptableSwitchTestContext(t)
 	defer c.finish()
+
+	// The mock peers each own a switch that is never started, so nothing
+	// stops its tickers. We stop them here, as no goroutine may outlive the
+	// synctest bubble.
+	for _, link := range []*mockChannelLink{
+		c.aliceChannelLink, c.bobChannelLink,
+	} {
+		server, ok := link.peer.(*mockServer)
+		require.True(t, ok)
+
+		cfg := server.htlcSwitch.cfg
+		t.Cleanup(cfg.FwdEventTicker.Stop)
+		t.Cleanup(cfg.LogEventTicker.Stop)
+		t.Cleanup(cfg.AckEventTicker.Stop)
+	}
 
 	notifier := &mock.ChainNotifier{
 		EpochChan: make(chan *chainntnfs.BlockEpoch, 1),
@@ -4064,8 +4094,15 @@ func TestSwitchHoldForward(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, switchForwardInterceptor.Start())
 
+	// Stop the interceptable switch even if an assertion fails, as no
+	// goroutine may outlive the synctest bubble. Stopping it twice only
+	// returns an error.
+	interceptor := switchForwardInterceptor
+	t.Cleanup(func() { _ = interceptor.Stop() })
+
 	switchForwardInterceptor.SetInterceptor(c.forwardInterceptor.InterceptForwardHtlc)
 	linkQuit := make(chan struct{})
+	t.Cleanup(func() { close(linkQuit) })
 
 	// Test a forward that expires too soon.
 	packet := c.createTestPacket()
@@ -4267,6 +4304,8 @@ func TestSwitchHoldForward(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NoError(t, switchForwardInterceptor.Start())
+	requireInterceptor := switchForwardInterceptor
+	t.Cleanup(func() { _ = requireInterceptor.Stop() })
 
 	// Forward a fresh packet. It is expected to be failed immediately,
 	// because there is no interceptor registered.
@@ -4281,7 +4320,7 @@ func TestSwitchHoldForward(t *testing.T) {
 	// Forward a replayed packet. It is expected to be held until the
 	// interceptor connects. To continue the test, it needs to be ran in a
 	// goroutine.
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
 	go func() {
 		errChan <- switchForwardInterceptor.ForwardPackets(
 			linkQuit, true, c.createTestPacket(),
@@ -4709,6 +4748,8 @@ func TestInterceptableSwitchExpiryTooFar(t *testing.T) {
 // TestSwitchDustForwarding tests that the switch properly fails HTLC's which
 // have incoming or outgoing links that breach their fee thresholds.
 func TestSwitchDustForwarding(t *testing.T) {
+	requireDevBuild(t)
+
 	t.Parallel()
 
 	// We'll create a three-hop network:

@@ -28,6 +28,12 @@ type AmpSubInvoiceHtlc struct {
 	Preimage   []byte
 }
 
+type Bolt12Invoice struct {
+	InvoiceID int64
+	OfferID   sql.NullInt64
+	Envelope  []byte
+}
+
 type ChainParam struct {
 	SingleRow bool
 	Network   string
@@ -121,6 +127,16 @@ type GraphNodeExtraType struct {
 type GraphNodeFeature struct {
 	NodeID     int64
 	FeatureBit int32
+}
+
+type GraphPreferredChannel struct {
+	Scid      []byte
+	ChannelID int64
+}
+
+type GraphPreferredNode struct {
+	PubKey []byte
+	NodeID int64
 }
 
 type GraphPruneLog struct {

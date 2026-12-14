@@ -135,7 +135,9 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 	parseAddr func(addr string) (net.Addr, error),
 	rpcLogger btclog.Logger, aliasMgr *aliasmgr.Manager,
 	auxDataParser fn.Option[AuxDataParser],
-	invoiceHtlcModifier *invoices.HtlcModificationInterceptor) error {
+	invoiceHtlcModifier *invoices.HtlcModificationInterceptor,
+	offerCreator fn.Option[invoicesrpc.OfferCreator],
+	bolt12Backend fn.Option[invoicesrpc.Bolt12Backend]) error {
 
 	// First, we'll use reflect to obtain a version of the config struct
 	// that allows us to programmatically inspect its fields.
@@ -287,6 +289,12 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 			subCfgValue.FieldByName("GetAlias").Set(
 				reflect.ValueOf(aliasMgr.GetPeerAlias),
 			)
+			// Share the root RPC's wire policy with the tagged
+			// invoice subserver.
+			usePendingSettle := cfg.Invoices.UseStatusPendingSettle
+			subCfgValue.FieldByName("UseStatusPendingSettle").Set(
+				reflect.ValueOf(usePendingSettle),
+			)
 
 			parseAuxData := func(m proto.Message) error {
 				return fn.MapOptionZ(
@@ -301,6 +309,19 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 			subCfgValue.FieldByName("ParseAuxData").Set(
 				reflect.ValueOf(parseAuxData),
 			)
+
+			offerCreator.WhenSome(func(c invoicesrpc.OfferCreator) {
+				subCfgValue.FieldByName("OfferCreator").Set(
+					reflect.ValueOf(c),
+				)
+			})
+
+			setBolt12Backend := func(b invoicesrpc.Bolt12Backend) {
+				subCfgValue.FieldByName("Bolt12Backend").Set(
+					reflect.ValueOf(b),
+				)
+			}
+			bolt12Backend.WhenSome(setBolt12Backend)
 
 		case *neutrinorpc.Config:
 			subCfgValue := extractReflectValue(subCfg)

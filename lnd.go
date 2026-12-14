@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcwallet/wallet"
 	proxy "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/lightningnetwork/lnd/autopilot"
 	"github.com/lightningnetwork/lnd/build"
@@ -31,7 +32,9 @@ import (
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/watchonlyrpc"
+	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/rpcwallet"
 	"github.com/lightningnetwork/lnd/macaroons"
 	"github.com/lightningnetwork/lnd/monitoring"
@@ -400,7 +403,7 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 
 	// Now that both the WalletUnlocker and LightningService have been
 	// registered with the GRPC server, we can start listening.
-	err = startGrpcListen(cfg, grpcServer, grpcListeners)
+	err = startGrpcListen(cfg, grpcServer, grpcListeners, true)
 	if err != nil {
 		return mkErr("error starting gRPC listener", err)
 	}
@@ -514,6 +517,11 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 	defer chainControlResult.CleanUp()
 
 	activeChainControl := chainControlResult.ChainControl
+
+	// Publish recovery access before waiting for a signer: StopDaemon is
+	// already available while the full server dependencies are still
+	// absent.
+	rpcServer.setRecoveryReader(activeChainControl.Wallet.GetRecoveryInfo)
 
 	// If the signer dials this node rather than the other way around, chain
 	// control returned the receiving side of that connection. Start the
@@ -741,6 +749,22 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 		return mkErr("unable to load permanent TLS certificate", err)
 	}
 
+	// Mark any scheduled startup recovery rescan as pending before RPC
+	// becomes active so GetRecoveryInfo does not report finished during
+	// the initial pre-rewind header scan.
+	unlockParams := activeChainControl.Cfg.WalletUnlockParams
+	resetWalletTxns := unlockParams != nil &&
+		unlockParams.ResetWalletTransactions
+	var onResyncStarted func()
+	if resetWalletTxns && unlockParams.RecoveryWindow > 0 {
+		rpcServer.startupRescanPending.Store(true)
+		defer rpcServer.startupRescanPending.Store(false)
+
+		onResyncStarted = func() {
+			rpcServer.startupRescanPending.Store(false)
+		}
+	}
+
 	// Now we have created all dependencies necessary to populate and
 	// start the RPC server.
 	err = rpcServer.addDeps(
@@ -763,75 +787,30 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 		return mkErr("error notifying ready", err)
 	}
 
-	// We'll wait until we're fully synced to continue the start up of the
-	// remainder of the daemon. This ensures that we don't accept any
-	// possibly invalid state transitions, or accept channels with spent
-	// funds.
-	_, bestHeight, err := activeChainControl.ChainIO.GetBestBlock()
-	if err != nil {
-		return mkErr("unable to determine chain tip", err)
-	}
-
-	ltndLog.InfoS(ctx, "Waiting for chain backend to finish sync",
-		slog.Int64("start_height", int64(bestHeight)))
-
-	type syncResult struct {
-		synced        bool
-		bestBlockTime int64
-		err           error
-	}
-
-	var syncedResChan = make(chan syncResult, 1)
-
-	for {
-		// We check if the wallet is synced in a separate goroutine as
-		// the call is blocking, and we want to be able to interrupt it
-		// if the daemon is shutting down.
-		go func() {
-			synced, bestBlockTime, err := activeChainControl.Wallet.
-				IsSynced()
-			syncedResChan <- syncResult{synced, bestBlockTime, err}
-		}()
-
-		select {
-		case <-interceptor.ShutdownChannel():
-			return nil
-
-		case res := <-syncedResChan:
-			if res.err != nil {
-				return mkErr("unable to determine if wallet "+
-					"is synced", res.err)
-			}
-
-			ltndLog.DebugS(ctx, "Syncing to block chain",
-				"best_block_time", time.Unix(res.bestBlockTime, 0),
-				"is_synced", res.synced)
-
-			if res.synced {
-				break
-			}
-
-			// If we're not yet synced, we'll wait for a second
-			// before checking again.
-			select {
-			case <-interceptor.ShutdownChannel():
-				return nil
-
-			case <-time.After(time.Second):
-				continue
-			}
+	// Wait until the chain backend and wallet finish initial sync, and run
+	// any requested startup tx rewind before starting the peer server.
+	var internalWallet btcwallet.ManagedWallet
+	if resetWalletTxns {
+		// Only the rewind path needs the underlying managed wallet.
+		provider, ok := lnwallet.
+			ResolveWalletCapability[*btcwallet.BtcWallet](
+			activeChainControl.Wallet,
+		)
+		if ok {
+			internalWallet = provider.InternalWallet()
 		}
-
-		break
 	}
-
-	_, bestHeight, err = activeChainControl.ChainIO.GetBestBlock()
+	interrupted, err := syncStartupWallet(
+		ctx, activeChainControl.Wallet, internalWallet,
+		activeChainControl.ChainIO, resetWalletTxns,
+		onResyncStarted, interceptor.ShutdownChannel(),
+	)
 	if err != nil {
-		return mkErr("unable to determine chain tip", err)
+		return mkErr("error syncing wallet during startup", err)
 	}
-
-	ltndLog.InfoS(ctx, "Chain backend is fully synced!",
-		"end_height", bestHeight)
+	if interrupted {
+		return nil
+	}
 
 	// With all the relevant chains initialized, we can finally start the
 	// server itself. We start the server in an asynchronous goroutine so
@@ -885,6 +864,210 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 	// the interrupt handler.
 	<-interceptor.ShutdownChannel()
 	return nil
+}
+
+// isShutdownClosed reports whether shutdownChan has been closed.
+func isShutdownClosed(shutdownChan <-chan struct{}) bool {
+	select {
+	case <-shutdownChan:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitForWalletSynced waits for readiness and maps daemon shutdown to a clean
+// interruption, including when it races a successful readiness notification.
+func waitForWalletSynced(ctx context.Context,
+	walletSyncer lnwallet.WalletController,
+	shutdownChan <-chan struct{}) (bool, error) {
+
+	err := walletSyncer.WaitForSync(ctx)
+	if isShutdownClosed(shutdownChan) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("wait for wallet sync: %w", err)
+	}
+
+	return false, nil
+}
+
+// runStartupResync calls internalWallet.Resync until the local rewind commits
+// or fails cleanly, waiting on transient busy-syncer states before retrying.
+func runStartupResync(syncCtx context.Context,
+	walletSyncer lnwallet.WalletController,
+	internalWallet wallet.Controller, startHeight uint32,
+	shutdownChan <-chan struct{}) (bool, error) {
+
+	for {
+		err := internalWallet.Resync(syncCtx, startHeight)
+		if err == nil {
+			return false, nil
+		}
+		if isShutdownClosed(shutdownChan) {
+			return true, nil
+		}
+		if !errors.Is(err, wallet.ErrStateForbidden) {
+			return false, fmt.Errorf("unable to resync "+
+				"wallet history: %w", err)
+		}
+
+		interrupted, waitErr := waitForWalletSynced(
+			syncCtx, walletSyncer, shutdownChan,
+		)
+		if waitErr != nil || interrupted {
+			return interrupted, waitErr
+		}
+	}
+}
+
+// clearUnconfirmedWalletTxns deletes all unmined wallet txns before a startup
+// birthday rewind so --reset-wallet-transactions preserves master's clearing of
+// stuck or evicted unconfirmed txns across all wallet storage backends.
+func clearUnconfirmedWalletTxns(ctx context.Context,
+	internalWallet btcwallet.ManagedWallet,
+	shutdownChan <-chan struct{}) (bool, error) {
+
+	txns, err := internalWallet.ListTxns(ctx, wallet.TxQuery{
+		StartHeight: btcwallet.UnconfirmedHeight,
+		EndHeight:   btcwallet.UnconfirmedHeight,
+	})
+	if isShutdownClosed(shutdownChan) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("unable to list unconfirmed wallet "+
+			"txns: %w", err)
+	}
+
+	for _, tx := range txns {
+		err := internalWallet.DeleteUnconfirmedTx(ctx, tx.Hash)
+		if isShutdownClosed(shutdownChan) {
+			return true, nil
+		}
+
+		// Deleting a parent unmined tx removes its descendants, so
+		// already-removed or already-confirmed entries are benign.
+		if errors.Is(err, wallet.ErrTxNotFound) ||
+			errors.Is(err, wallet.ErrTxNotUnconfirmed) {
+
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("unable to delete "+
+				"unconfirmed tx %v: %w", tx.Hash, err)
+		}
+	}
+
+	return false, nil
+}
+
+// rewindStartupWallet clears unconfirmed wallet txns, rewinds the wallet to its
+// birthday block after initial sync settles, invokes onResyncStarted once
+// rewind commits, and waits for post-rewind catch-up before startup continues.
+func rewindStartupWallet(ctx, syncCtx context.Context,
+	walletSyncer lnwallet.WalletController,
+	internalWallet btcwallet.ManagedWallet, onResyncStarted func(),
+	shutdownChan <-chan struct{}) (bool, error) {
+
+	if internalWallet == nil {
+		return false, errors.New("missing internal wallet " +
+			"for tx history reset")
+	}
+
+	preInfo, err := internalWallet.Info(syncCtx)
+
+	// An admitted Info read can succeed after shutdown. Check the signal
+	// before using its result to start a rewind.
+	if isShutdownClosed(shutdownChan) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("unable to rewind wallet "+
+			"history: %w", err)
+	}
+
+	startHeight := uint32(0)
+	if preInfo.BirthdayBlock.Height > 0 {
+		startHeight = uint32(preInfo.BirthdayBlock.Height)
+	}
+
+	ltndLog.WarnS(ctx, "Clearing unconfirmed wallet txns and rewinding "+
+		"wallet to birthday block for rescan; remember to disable "+
+		"reset-wallet-transactions on next startup", nil)
+
+	interrupted, err := clearUnconfirmedWalletTxns(
+		syncCtx, internalWallet, shutdownChan,
+	)
+	if err != nil || interrupted {
+		return interrupted, err
+	}
+
+	interrupted, err = runStartupResync(
+		syncCtx, walletSyncer, internalWallet, startHeight,
+		shutdownChan,
+	)
+	if err != nil || interrupted {
+		return interrupted, err
+	}
+
+	if onResyncStarted != nil {
+		onResyncStarted()
+	}
+
+	return waitForWalletSynced(syncCtx, walletSyncer, shutdownChan)
+}
+
+// syncStartupWallet waits for the wallet to reach initial chain sync, runs an
+// optional birthday rewind when resetWalletTxns is true, and waits for
+// post-rewind catch-up before startup continues.
+func syncStartupWallet(ctx context.Context,
+	walletSyncer lnwallet.WalletController,
+	internalWallet btcwallet.ManagedWallet, chainIO lnwallet.BlockChainIO,
+	resetWalletTxns bool, onResyncStarted func(),
+	shutdownChan <-chan struct{}) (bool, error) {
+
+	_, bestHeight, err := chainIO.GetBestBlock()
+	if err != nil {
+		return false, fmt.Errorf("unable to determine chain tip: %w",
+			err)
+	}
+
+	ltndLog.InfoS(ctx, "Waiting for chain backend to finish sync",
+		slog.Int64("start_height", int64(bestHeight)))
+
+	// Tie both readiness waits and the optional rewind to daemon shutdown.
+	syncCtx, cancel := lnutils.ContextFromQuit(shutdownChan)
+	defer cancel()
+
+	interrupted, err := waitForWalletSynced(
+		syncCtx, walletSyncer, shutdownChan,
+	)
+	if err != nil || interrupted {
+		return interrupted, err
+	}
+
+	if resetWalletTxns {
+		interrupted, err = rewindStartupWallet(
+			ctx, syncCtx, walletSyncer, internalWallet,
+			onResyncStarted, shutdownChan,
+		)
+		if err != nil || interrupted {
+			return interrupted, err
+		}
+	}
+
+	_, bestHeight, err = chainIO.GetBestBlock()
+	if err != nil {
+		return false, fmt.Errorf("unable to determine chain tip: %w",
+			err)
+	}
+
+	ltndLog.InfoS(ctx, "Chain backend is fully synced!",
+		"end_height", bestHeight)
+
+	return false, nil
 }
 
 // bakeMacaroon creates a new macaroon with newest version and the given
@@ -984,15 +1167,14 @@ func createWalletUnlockerService(cfg *Config) *walletunlocker.UnlockerService {
 		cfg.AdminMacPath, cfg.ReadMacPath, cfg.InvoiceMacPath,
 	}
 
-	return walletunlocker.New(
-		cfg.ActiveNetParams.Params, macaroonFiles,
-		cfg.ResetWalletTransactions, nil,
-	)
+	return walletunlocker.New(cfg.ActiveNetParams.Params, macaroonFiles)
 }
 
-// startGrpcListen starts the GRPC server on the passed listeners.
+// startGrpcListen starts each listener and signals readiness. Only the main
+// server registers Prometheus metrics; dedicated signing listeners reuse the
+// same serving lifetime without duplicating global metric registration.
 func startGrpcListen(cfg *Config, grpcServer *grpc.Server,
-	listeners []*ListenerWithSignal) error {
+	listeners []*ListenerWithSignal, registerPrometheus bool) error {
 
 	// Use a WaitGroup so we can be sure the instructions on how to input the
 	// password is the last thing to be printed to the console.
@@ -1012,7 +1194,7 @@ func startGrpcListen(cfg *Config, grpcServer *grpc.Server,
 	}
 
 	// If Prometheus monitoring is enabled, start the Prometheus exporter.
-	if cfg.Prometheus.Enabled() {
+	if registerPrometheus && cfg.Prometheus.Enabled() {
 		err := monitoring.ExportPrometheusMetrics(
 			grpcServer, cfg.Prometheus,
 		)
@@ -1183,13 +1365,13 @@ func makeRemoteSignerListeners(cfg *Config) ([]*ListenerWithSignal, error) {
 // port when no port is specified.
 func normalizeRemoteSignerListenAddrs(cfg *Config) ([]net.Addr, error) {
 	if cfg.RemoteSigner == nil ||
-		len(cfg.RemoteSigner.ExperimentalRPCListeners) == 0 {
+		len(cfg.RemoteSigner.RPCListeners) == 0 {
 
 		return nil, nil
 	}
 
 	addrs, err := lncfg.NormalizeAddresses(
-		cfg.RemoteSigner.ExperimentalRPCListeners,
+		cfg.RemoteSigner.RPCListeners,
 		strconv.Itoa(lncfg.DefaultRemoteSignerListenPort),
 		cfg.net.ResolveTCPAddr,
 	)
@@ -1286,7 +1468,7 @@ func startInboundWatchOnlyRPCServer(cfg *Config,
 	watchonlyrpc.RegisterWatchOnlyServer(grpcServer,
 		&watchonlyrpc.InboundServer{Conn: conn})
 
-	err = startGrpcListenNoPrometheus(grpcServer, listeners)
+	err = startGrpcListen(cfg, grpcServer, listeners, false)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1294,33 +1476,4 @@ func startInboundWatchOnlyRPCServer(cfg *Config,
 	success = true
 
 	return grpcServer, listeners, interceptor, nil
-}
-
-// startGrpcListenNoPrometheus starts a gRPC server on the passed listeners
-// without exporting Prometheus metrics. This is used by the dedicated remote
-// signer RPC server because Prometheus registration must remain a single-shot
-// operation on the main RPC server.
-func startGrpcListenNoPrometheus(grpcServer *grpc.Server,
-	listeners []*ListenerWithSignal) error {
-
-	// We only use the wait group to wait until each listener has signaled
-	// readiness, not until the serving goroutines exit.
-	var wg sync.WaitGroup
-
-	for _, lis := range listeners {
-		wg.Add(1)
-		go func() {
-			rpcsLog.Infof("Remote signer RPC server listening "+
-				"on %s", lis.Addr())
-
-			close(lis.Ready)
-			wg.Done()
-
-			_ = grpcServer.Serve(lis)
-		}()
-	}
-
-	wg.Wait()
-
-	return nil
 }

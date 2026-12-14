@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +37,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwallet/chanfunding"
+	"github.com/lightningnetwork/lnd/lnwallet/chanvalidate"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"golang.org/x/crypto/salsa20"
 )
@@ -62,20 +62,6 @@ var (
 	// expected TLV.
 	errNoPartialSig = fmt.Errorf("partial sig not found")
 )
-
-// WriteOutpoint writes an outpoint to an io.Writer. This is not the same as
-// the channeldb variant as this uses WriteVarBytes for the Hash.
-func WriteOutpoint(w io.Writer, o *wire.OutPoint) error {
-	scratch := make([]byte, 4)
-
-	if err := wire.WriteVarBytes(w, 0, o.Hash[:]); err != nil {
-		return err
-	}
-
-	byteOrder.PutUint32(scratch, o.Index)
-	_, err := w.Write(scratch)
-	return err
-}
 
 const (
 	// MinBtcRemoteDelay is the minimum CSV delay we will require the remote
@@ -367,6 +353,11 @@ type DevConfig struct {
 	// for the funding transaction to be confirmed before forgetting
 	// channels that aren't initiated by us.
 	MaxWaitNumBlocksFundingConf uint32
+
+	// AllowStaticRemoteKey allows opening and accepting new static remote
+	// key channels. Production nodes no longer do this, but integration
+	// tests still need such channels to cover the ones that exist.
+	AllowStaticRemoteKey bool
 }
 
 // Config defines the configuration for the FundingManager. All elements
@@ -505,7 +496,7 @@ type Config struct {
 	// ReportShortChanID allows the funding manager to report the confirmed
 	// short channel ID of a formerly pending zero-conf channel to outside
 	// sub-systems.
-	ReportShortChanID func(wire.OutPoint) error
+	ReportShortChanID func(wire.OutPoint, lnwire.ShortChannelID) error
 
 	// ZombieSweeperInterval is the periodic time interval in which the
 	// zombie sweeper is run.
@@ -553,9 +544,9 @@ type Config struct {
 		*chanstate.OpenChannel, *btcec.PublicKey)
 
 	// NotifyFundingTimeout informs the ChannelNotifier when a pending-open
-	// channel times out because the funding transaction hasn't confirmed.
-	// This is only called for the fundee and only if the channel is
-	// zero-conf.
+	// responder channel is discarded because its funding transaction did
+	// not confirm in time or its confirmed funding output failed
+	// validation.
 	NotifyFundingTimeout func(wire.OutPoint, *btcec.PublicKey)
 
 	// EnableUpfrontShutdown specifies whether the upfront shutdown script
@@ -873,6 +864,13 @@ func (f *Manager) rebroadcastFundingTx(c *chanstate.OpenChannel) {
 // selected by the caller, but if not, will be automatically selected.
 type PendingChanID = [32]byte
 
+// allowStaticRemoteKey returns true if this node may open or accept new
+// static remote key channels. Only the dev config of an integration build can
+// enable this, as production nodes leave the dev config nil.
+func (f *Manager) allowStaticRemoteKey() bool {
+	return f.cfg.Dev != nil && f.cfg.Dev.AllowStaticRemoteKey
+}
+
 // nextPendingChanID returns the next free pending channel ID to be used to
 // identify a particular future channel funding workflow.
 func (f *Manager) nextPendingChanID() PendingChanID {
@@ -970,6 +968,32 @@ func (c *chanIdentifier) setChanID(chanID lnwire.ChannelID) {
 // hasChanID returns true if the active channel ID has been set.
 func (c *chanIdentifier) hasChanID() bool {
 	return c.chanIDSet
+}
+
+// cleanupPendingChannel releases all in-memory and persisted state held for
+// a pending channel that will never be opened or announced. It is safe to
+// call more than once for the same channel: every step is idempotent.
+func (f *Manager) cleanupPendingChannel(chanPoint *wire.OutPoint,
+	chanID lnwire.ChannelID) {
+
+	// Close the local discovery signal so any channel_ready handler waiting
+	// on it is released rather than blocked until restart.
+	if signal, ok := f.localDiscoverySignals.LoadAndDelete(chanID); ok {
+		close(signal)
+	}
+
+	// Remove the initial forwarding policy; it is otherwise only deleted
+	// once the channel is announced.
+	if err := f.deleteInitialForwardingPolicy(chanID); err != nil {
+		log.Debugf("Unable to delete initial forwarding policy for "+
+			"chanID=%x: %v", chanID[:], err)
+	}
+
+	// Remove the channel opening state if one was persisted.
+	if err := f.deleteChannelOpeningState(chanPoint); err != nil {
+		log.Debugf("Unable to delete channel opening state for "+
+			"ChannelPoint(%v): %v", chanPoint, err)
+	}
 }
 
 // failFundingFlow will fail the active funding flow with the target peer,
@@ -1628,14 +1652,22 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 		return
 	}
 
-	// Ensure that the pendingChansLimit is respected.
+	// Ensure that the pendingChansLimit is respected. Reservations that
+	// aren't in the database yet count towards it too.
 	pendingChans, err := f.cfg.ChannelDB.FetchPendingChannels()
 	if err != nil {
 		f.failFundingFlow(peer, cid, err)
 		return
 	}
 
-	if len(pendingChans) > pendingChansLimit {
+	totalPending := len(pendingChans)
+	f.resMtx.RLock()
+	for _, peerReservations := range f.activeReservations {
+		totalPending += len(peerReservations)
+	}
+	f.resMtx.RUnlock()
+
+	if totalPending >= pendingChansLimit {
 		f.failFundingFlow(peer, cid, lnwire.ErrMaxPendingChannels)
 		return
 	}
@@ -1718,6 +1750,7 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 	// signaling.
 	chanType, commitType, err := negotiateCommitmentType(
 		msg.ChannelType, peer.LocalFeatures(), peer.RemoteFeatures(),
+		f.allowStaticRemoteKey(),
 	)
 	if err != nil {
 		// TODO(roasbeef): should be using soft errors
@@ -1758,8 +1791,10 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 
 	// If the zero-conf channel type wasn't negotiated and the fundee still
 	// wants a zero-conf channel, perform more checks. Require that both
-	// sides have the scid-alias feature bit set. We don't require anchors
-	// here - this is for compatibility with LDK.
+	// sides have the scid-alias feature bit set. Commitment type
+	// negotiation has already restricted new channels to anchor or newer
+	// commitment types, so only the scid-alias feature needs checking
+	// here.
 	if !zeroConf && acceptorResp.ZeroConf {
 		if !scidFeatureVal {
 			// Fail the funding flow.
@@ -2764,7 +2799,7 @@ func (f *Manager) fundeeProcessFundingCreated(peer lnpeer.Peer,
 	if err := peer.AddPendingChannel(channelID, f.quit); err != nil {
 		pubKey := peer.IdentityKey().SerializeCompressed()
 		log.Errorf("Unable to add pending channel %v with peer %x: %v",
-			cid.chanID, pubKey, err)
+			channelID, pubKey, err)
 	}
 
 	// Once Brontide is aware of this channel, we need to set it in
@@ -2789,7 +2824,9 @@ func (f *Manager) fundeeProcessFundingCreated(peer lnpeer.Peer,
 	// With a permanent channel id established we can save the respective
 	// forwarding policy in the database. In the channel announcement phase
 	// this forwarding policy is retrieved and applied.
-	err = f.saveInitialForwardingPolicy(cid.chanID, &forwardingPolicy)
+	err = f.cfg.ChannelDB.SaveInitialForwardingPolicy(
+		fundingOut, &forwardingPolicy,
+	)
 	if err != nil {
 		log.Errorf("Unable to store the forwarding policy: %v", err)
 	}
@@ -2902,8 +2939,8 @@ func (f *Manager) funderProcessFundingSigned(peer lnpeer.Peer,
 	// We have to store the forwardingPolicy before the reservation context
 	// is deleted. The policy will then be read and applied in
 	// newChanAnnouncement.
-	err = f.saveInitialForwardingPolicy(
-		permChanID, &resCtx.forwardingPolicy,
+	err = f.cfg.ChannelDB.SaveInitialForwardingPolicy(
+		*fundingPoint, &resCtx.forwardingPolicy,
 	)
 	if err != nil {
 		log.Errorf("Unable to store the forwarding policy: %v", err)
@@ -2917,6 +2954,7 @@ func (f *Manager) funderProcessFundingSigned(peer lnpeer.Peer,
 		partialSig, err := msg.PartialSig.UnwrapOrErrV(errNoPartialSig)
 		if err != nil {
 			f.failFundingFlow(peer, cid, err)
+			f.cleanupPendingChannel(fundingPoint, permChanID)
 
 			return
 		}
@@ -2929,6 +2967,7 @@ func (f *Manager) funderProcessFundingSigned(peer lnpeer.Peer,
 		if err != nil {
 			log.Errorf("unable to parse signature: %v", err)
 			f.failFundingFlow(peer, cid, err)
+			f.cleanupPendingChannel(fundingPoint, permChanID)
 			return
 		}
 	}
@@ -2940,6 +2979,7 @@ func (f *Manager) funderProcessFundingSigned(peer lnpeer.Peer,
 		log.Errorf("Unable to complete reservation sign "+
 			"complete: %v", err)
 		f.failFundingFlow(peer, cid, err)
+		f.cleanupPendingChannel(fundingPoint, permChanID)
 		return
 	}
 
@@ -3058,16 +3098,9 @@ type confirmedChannel struct {
 	fundingTx *wire.MsgTx
 }
 
-// fundingTimeout is called when callers of waitForFundingWithTimeout receive
-// an ErrConfirmationTimeout. It is used to clean-up channel state and mark the
-// channel as closed. The error is only returned for the responder of the
-// channel flow.
-func (f *Manager) fundingTimeout(c *chanstate.OpenChannel,
-	pendingID PendingChanID) error {
-
-	// We'll get a timeout if the number of blocks mined since the channel
-	// was initiated reaches MaxWaitNumBlocksFundingConf and we are not the
-	// channel initiator.
+// discardPendingChannel closes a channel that cannot complete funding and
+// notifies subsystems that still track the pending channel.
+func (f *Manager) discardPendingChannel(c *chanstate.OpenChannel) error {
 	localBalance := c.LocalCommitment.LocalBalance.ToSatoshis()
 	closeInfo := &channeldb.ChannelCloseSummary{
 		ChainHash:               c.ChainHash,
@@ -3081,8 +3114,7 @@ func (f *Manager) fundingTimeout(c *chanstate.OpenChannel,
 		LocalChanConfig:         c.LocalChanCfg,
 	}
 
-	// Close the channel with us as the initiator because we are timing the
-	// channel out.
+	// Record that we initiated the cancellation locally.
 	if err := c.CloseChannel(
 		closeInfo, channeldb.ChanStatusLocalCloseInitiator,
 	); err != nil {
@@ -3090,8 +3122,26 @@ func (f *Manager) fundingTimeout(c *chanstate.OpenChannel,
 			c.FundingOutpoint, err)
 	}
 
-	// Notify other subsystems about the funding timeout.
+	// Closing the channel already removed its persisted opening state.
+	chanID := lnwire.NewChanIDFromOutPoint(c.FundingOutpoint)
+	if signal, ok := f.localDiscoverySignals.LoadAndDelete(chanID); ok {
+		close(signal)
+	}
+	f.handleChannelReadyBarriers.Delete(chanID)
+
 	f.cfg.NotifyFundingTimeout(c.FundingOutpoint, c.IdentityPub)
+
+	return nil
+}
+
+// fundingTimeout closes a pending channel when the funding responder has
+// waited MaxWaitNumBlocksFundingConf blocks without confirmation.
+func (f *Manager) fundingTimeout(c *chanstate.OpenChannel,
+	pendingID PendingChanID) error {
+
+	if err := f.discardPendingChannel(c); err != nil {
+		return err
+	}
 
 	timeoutErr := fmt.Errorf("timeout waiting for funding tx (%v) to "+
 		"confirm", c.FundingOutpoint)
@@ -3171,7 +3221,7 @@ func (f *Manager) waitForFundingWithTimeout(
 
 	case confirmedChannel, ok := <-confChan:
 		if !ok {
-			return nil, fmt.Errorf("waiting for funding" +
+			return nil, fmt.Errorf("waiting for funding " +
 				"confirmation failed")
 		}
 		return confirmedChannel, nil
@@ -3530,7 +3580,44 @@ func (f *Manager) handleFundingConfirmation(
 	// used.
 	err := f.cfg.Wallet.ValidateChannel(completeChan, confChannel.fundingTx)
 	if err != nil {
-		// TODO(roasbeef): delete chan state?
+		// Only discard a responder channel when the confirmed funding
+		// output itself fails validation (missing outpoint, wrong
+		// script, or wrong amount). Those errors prove the on-chain
+		// output can never match what was negotiated and a peer can
+		// trigger them despite passing funding_created.
+		//
+		// All other errors (including wallet/signer errors and
+		// ErrScriptValidateError, which only runs after the confirmed
+		// output passes outpoint, script, and amount checks) still
+		// block the channel from opening but leave it pending so state
+		// for a real funded output isn't discarded on a potentially
+		// recoverable local signing issue. Initiator channels also
+		// remain pending because the initiator may have funds in the
+		// output (for example with PSBT or shim funding).
+		isFundingOutputErr := errors.Is(
+			err, chanvalidate.ErrInvalidOutPoint,
+		) ||
+			errors.Is(err, chanvalidate.ErrWrongPkScript) ||
+			errors.Is(err, chanvalidate.ErrInvalidSize)
+		if isFundingOutputErr && !completeChan.IsInitiator {
+			closeErr := f.discardPendingChannel(completeChan)
+			if closeErr == nil {
+				log.Warnf("Discarded invalid pending "+
+					"ChannelPoint(%v): %v", fundingPoint,
+					err)
+			} else {
+				log.Errorf("Unable to discard invalid pending "+
+					"ChannelPoint(%v): %v", fundingPoint,
+					closeErr)
+				err = errors.Join(err, closeErr)
+			}
+		} else if isFundingOutputErr {
+			log.Errorf("Initiator ChannelPoint(%v) failed "+
+				"funding output validation, leaving pending "+
+				"for manual intervention: %v", fundingPoint,
+				err)
+		}
+
 		return fmt.Errorf("unable to validate channel: %w", err)
 	}
 
@@ -3726,7 +3813,8 @@ func (f *Manager) sendChannelReady(completeChan *chanstate.OpenChannel,
 		log.Infof("Peer(%x) is online, sending ChannelReady "+
 			"for ChannelID(%v)", peerKey, chanID)
 
-		if err := peer.SendMessage(true, channelReadyMsg); err == nil {
+		err = peer.SendMessage(true, channelReadyMsg)
+		if err == nil {
 			// Sending succeeded, we can break out and continue the
 			// funding flow.
 			break
@@ -3807,6 +3895,16 @@ func (f *Manager) extractAnnounceParams(c *chanstate.OpenChannel) (
 	capacityMSat := lnwire.NewMSatFromSatoshis(c.Capacity)
 	if fwdMaxHTLC > capacityMSat {
 		fwdMaxHTLC = capacityMSat
+	}
+
+	// MinHTLCOut is our preference, not a constraint imposed by the
+	// peer. Do not let it raise the advertised minimum above the
+	// remote's maximum.
+	if fwdMinHTLC > fwdMaxHTLC {
+		log.Warnf("ChannelPoint(%v): capping advertised minimum HTLC "+
+			"from %v to %v", c.FundingOutpoint, fwdMinHTLC,
+			fwdMaxHTLC)
+		fwdMinHTLC = fwdMaxHTLC
 	}
 
 	return fwdMinHTLC, fwdMaxHTLC
@@ -4098,14 +4196,25 @@ func (f *Manager) waitForZeroConfChannel(c *chanstate.OpenChannel) error {
 	// graph to avoid a race where other nodes learn about the confirmed
 	// SCID from gossip before our switch is ready to handle forwards using
 	// it. This is especially important for integration tests.
-	err = f.cfg.ReportShortChanID(c.FundingOutpoint)
+	err = f.cfg.ReportShortChanID(c.FundingOutpoint, confChan.shortChanID)
 	if err != nil {
 		// This should only fail if the link is not found in the
 		// Switch's linkIndex map. If this is the case, then the peer
 		// has gone offline and the next time the link is loaded, it
-		// will have a refreshed state. Just log an error here.
+		// will load the confirmed SCID from disk.
 		log.Errorf("unable to report scid for zero-conf channel "+
 			"channel: %v", err)
+
+		// The link may have written a commitment from its stale copy
+		// of the channel after we marked the SCID above and before it
+		// was removed, which puts the old SCID back on disk. The link
+		// has fully stopped once it's gone from the Switch, so we mark
+		// the SCID again.
+		err = c.MarkRealScid(confChan.shortChanID)
+		if err != nil {
+			return fmt.Errorf("unable to set confirmed SCID for "+
+				"zero conf channel: %w", err)
+		}
 	}
 
 	isPublic := c.ChannelFlags&lnwire.FFAnnounceChannel != 0
@@ -4436,6 +4545,15 @@ func (f *Manager) processChannelReady(peer lnpeer.Peer,
 		return
 	}
 
+	// A closed discovery signal also wakes waiters during funding cleanup.
+	// Only a channel marked open may proceed with channel_ready.
+	if channel.IsPending {
+		log.Debugf("Ignoring channel_ready for pending ChannelID(%v)",
+			chanID)
+
+		return
+	}
+
 	// If this is a taproot channel, then we can generate the set of nonces
 	// the remote party needs to send the next remote commitment here.
 	var firstVerNonce *musig2.Nonces
@@ -4694,7 +4812,9 @@ func (f *Manager) ensureInitialForwardingPolicy(chanID lnwire.ChannelID,
 	// And finally, if we found that the values currently stored aren't
 	// sufficient for the link, we'll update the database.
 	if needDBUpdate {
-		err := f.saveInitialForwardingPolicy(chanID, forwardingPolicy)
+		err := f.cfg.ChannelDB.SaveInitialForwardingPolicy(
+			channel.FundingOutpoint, forwardingPolicy,
+		)
 		if err != nil {
 			return fmt.Errorf("unable to update initial "+
 				"forwarding policy: %v", err)
@@ -5130,7 +5250,7 @@ func (f *Manager) handleInitFundingMsg(msg *InitFundingMsg) {
 	// commitment features.
 	chanType, commitType, err := negotiateCommitmentType(
 		msg.ChannelType, msg.Peer.LocalFeatures(),
-		msg.Peer.RemoteFeatures(),
+		msg.Peer.RemoteFeatures(), f.allowStaticRemoteKey(),
 	)
 	if err != nil {
 		log.Errorf("channel type negotiation failed: %v", err)
@@ -5670,16 +5790,6 @@ func (f *Manager) defaultForwardingPolicy(
 	}
 }
 
-// saveInitialForwardingPolicy saves the forwarding policy for the provided
-// chanPoint in the channelOpeningStateBucket.
-func (f *Manager) saveInitialForwardingPolicy(chanID lnwire.ChannelID,
-	forwardingPolicy *models.ForwardingPolicy) error {
-
-	return f.cfg.ChannelDB.SaveInitialForwardingPolicy(
-		chanID, forwardingPolicy,
-	)
-}
-
 // getInitialForwardingPolicy fetches the initial forwarding policy for a given
 // channel id from the database which will be applied during the channel
 // announcement phase.
@@ -5700,11 +5810,6 @@ func (f *Manager) deleteInitialForwardingPolicy(chanID lnwire.ChannelID) error {
 func (f *Manager) saveChannelOpeningState(chanPoint *wire.OutPoint,
 	state channelOpeningState, shortChanID *lnwire.ShortChannelID) error {
 
-	var outpointBytes bytes.Buffer
-	if err := WriteOutpoint(&outpointBytes, chanPoint); err != nil {
-		return err
-	}
-
 	// Save state and the uint64 representation of the shortChanID
 	// for later use.
 	scratch := make([]byte, 10)
@@ -5712,7 +5817,7 @@ func (f *Manager) saveChannelOpeningState(chanPoint *wire.OutPoint,
 	byteOrder.PutUint64(scratch[2:], shortChanID.ToUint64())
 
 	return f.cfg.ChannelDB.SaveChannelOpeningState(
-		outpointBytes.Bytes(), scratch,
+		*chanPoint, scratch,
 	)
 }
 
@@ -5722,13 +5827,8 @@ func (f *Manager) saveChannelOpeningState(chanPoint *wire.OutPoint,
 func (f *Manager) getChannelOpeningState(chanPoint *wire.OutPoint) (
 	channelOpeningState, *lnwire.ShortChannelID, error) {
 
-	var outpointBytes bytes.Buffer
-	if err := WriteOutpoint(&outpointBytes, chanPoint); err != nil {
-		return 0, nil, err
-	}
-
 	value, err := f.cfg.ChannelDB.GetChannelOpeningState(
-		outpointBytes.Bytes(),
+		*chanPoint,
 	)
 	if err != nil {
 		return 0, nil, err
@@ -5741,13 +5841,8 @@ func (f *Manager) getChannelOpeningState(chanPoint *wire.OutPoint) (
 
 // deleteChannelOpeningState removes any state for chanPoint from the database.
 func (f *Manager) deleteChannelOpeningState(chanPoint *wire.OutPoint) error {
-	var outpointBytes bytes.Buffer
-	if err := WriteOutpoint(&outpointBytes, chanPoint); err != nil {
-		return err
-	}
-
 	return f.cfg.ChannelDB.DeleteChannelOpeningState(
-		outpointBytes.Bytes(),
+		*chanPoint,
 	)
 }
 

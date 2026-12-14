@@ -46,7 +46,6 @@ import (
 	"github.com/lightningnetwork/lnd/onionmessage"
 	"github.com/lightningnetwork/lnd/routing"
 	"github.com/lightningnetwork/lnd/signal"
-	"github.com/lightningnetwork/lnd/sqldb"
 	"github.com/lightningnetwork/lnd/tor"
 )
 
@@ -471,7 +470,7 @@ type Config struct {
 	WalletUnlockPasswordFile string `long:"wallet-unlock-password-file" description:"The full path to a file (or pipe/device) that contains the password for unlocking the wallet; if set, no unlocking through RPC is possible and lnd will exit if no wallet exists or the password is incorrect; if wallet-unlock-allow-create is also set then lnd will ignore this flag if no wallet exists and allow a wallet to be created through RPC."`
 	WalletUnlockAllowCreate  bool   `long:"wallet-unlock-allow-create" description:"Don't fail with an error if wallet-unlock-password-file is set but no wallet exists yet."`
 
-	ResetWalletTransactions bool `long:"reset-wallet-transactions" description:"Removes all transaction history from the on-chain wallet on startup, forcing a full chain rescan starting at the wallet's birthday. Implements the same functionality as btcwallet's dropwtxmgr command. Should be set to false after successful execution to avoid rescanning on every restart of lnd."`
+	ResetWalletTransactions bool `long:"reset-wallet-transactions" description:"DEPRECATED. Legacy KVDB tx-history workaround. Clears unconfirmed txns and rewinds the on-chain wallet on startup for a full rescan starting at its birthday, preserving keys, labels, and confirmed tx metadata. Should be set to false after successful execution to avoid rescanning on every restart of lnd."`
 
 	CoinSelectionStrategy string `long:"coin-selection-strategy" description:"The strategy to use for selecting coins for wallet transactions." choice:"largest" choice:"random"`
 
@@ -693,6 +692,50 @@ func validateOnionMsgLimiter(name string, kbps, burstBytes uint64) error {
 	if burstBytes > uint64(math.MaxInt) {
 		return fmt.Errorf("%s burst-bytes=%v exceeds maximum %v",
 			name, burstBytes, math.MaxInt)
+	}
+
+	return nil
+}
+
+// validateOnionMsgConfig validates all onion message rate limiter options and
+// their mutual-exclusivity constraints.
+func validateOnionMsgConfig(opts *lncfg.ProtocolOptions) error {
+	if err := validateOnionMsgLimiter(
+		"protocol.onion-msg-peer",
+		opts.OnionMsgPeerKbps,
+		opts.OnionMsgPeerBurstBytes,
+	); err != nil {
+		return err
+	}
+	if err := validateOnionMsgLimiter(
+		"protocol.onion-msg-global",
+		opts.OnionMsgGlobalKbps,
+		opts.OnionMsgGlobalBurstBytes,
+	); err != nil {
+		return err
+	}
+	if err := validateOnionMsgLimiter(
+		"protocol.onion-msg-freebie",
+		opts.OnionMsgFreebieKbps,
+		opts.OnionMsgFreebieBurstBytes,
+	); err != nil {
+		return err
+	}
+
+	// The freebie bucket and relay-all are mutually exclusive: relay-all
+	// already admits strangers into the full per-peer onion message
+	// pipeline, so layering a narrower shared freebie bucket on top has
+	// no effect. validateOnionMsgLimiter above has already enforced the
+	// both-zero-or-both-positive invariant on the freebie pair, so it is
+	// sufficient to check a single field to detect "freebie enabled".
+	freebieEnabled := opts.OnionMsgFreebieKbps > 0 ||
+		opts.OnionMsgFreebieBurstBytes > 0
+	if opts.OnionMsgRelayAll && freebieEnabled {
+		return errors.New("protocol.onion-msg-relay-all and " +
+			"protocol.onion-msg-freebie-kbps are mutually " +
+			"exclusive: relay-all already admits strangers to " +
+			"the full per-peer pipeline, so layering a freebie " +
+			"bucket on top has no effect")
 	}
 
 	return nil
@@ -1206,18 +1249,7 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 	// limiter and leave the operator unprotected. Both zero is fine and
 	// explicitly means "disabled"; both positive is fine and enables
 	// the limiter.
-	if err := validateOnionMsgLimiter(
-		"protocol.onion-msg-peer",
-		cfg.ProtocolOptions.OnionMsgPeerKbps,
-		cfg.ProtocolOptions.OnionMsgPeerBurstBytes,
-	); err != nil {
-		return nil, mkErr("%s", err)
-	}
-	if err := validateOnionMsgLimiter(
-		"protocol.onion-msg-global",
-		cfg.ProtocolOptions.OnionMsgGlobalKbps,
-		cfg.ProtocolOptions.OnionMsgGlobalBurstBytes,
-	); err != nil {
+	if err := validateOnionMsgConfig(cfg.ProtocolOptions); err != nil {
 		return nil, mkErr("%s", err)
 	}
 
@@ -1438,6 +1470,8 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 			sigNetChallenge, sigNetSeeds,
 		)
 		cfg.ActiveNetParams.Params = &chainParams
+		cfg.ActiveNetParams.SignetChallengeDigest = lncfg.
+			SignetChallengeDigest(sigNetChallenge)
 	}
 	if numNets > 1 {
 		str := "The mainnet, testnet, testnet4, regtest, simnet and " +
@@ -2627,17 +2661,9 @@ func logWarningsForDeprecation(cfg Config) {
 	}
 }
 
-// bolt12Migrations names the development migrations that BOLT 12 offers need.
-// A release build does not apply them, so BOLT 12 tables exist only in a build
-// with the development migrations.
-var bolt12Migrations = []string{
-	"000016_offers",
-}
-
 // validateBolt12Offers makes sure that the node can run BOLT 12 offers. The
-// offer store lives in native SQL, and its migration must be part of this
-// build. Checking at startup keeps a node from failing later, on the first
-// offer or the first payment.
+// offer store lives in native SQL. Checking at startup keeps a node from
+// failing later, on the first offer or the first payment.
 func validateBolt12Offers(cfg *Config) error {
 	if cfg.ProtocolOptions.NoOnionMessages() {
 		return errors.New("protocol.bolt12-offers needs onion messages")
@@ -2661,28 +2687,5 @@ func validateBolt12Offers(cfg *Config) error {
 			"bitcoin.timelockdelta of at most %d", maxDelta)
 	}
 
-	if name, ok := missingMigration(bolt12Migrations); ok {
-		return fmt.Errorf("protocol.bolt12-offers needs the BOLT 12 "+
-			"development migrations, but %s is not part of this "+
-			"build, which needs the test_native_sql tag", name)
-	}
-
 	return nil
-}
-
-// missingMigration returns the first of the named migrations that this build
-// does not apply, and false if the build applies all of them.
-func missingMigration(names []string) (string, bool) {
-	known := make(map[string]struct{})
-	for _, migration := range sqldb.GetMigrations() {
-		known[migration.Name] = struct{}{}
-	}
-
-	for _, name := range names {
-		if _, ok := known[name]; !ok {
-			return name, true
-		}
-	}
-
-	return "", false
 }
